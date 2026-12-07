@@ -28,6 +28,21 @@ function fnv1aHash(input: string): string {
   return (h >>> 0).toString(36);
 }
 
+function normalizeGeminiId(raw: string): string {
+  const cleaned = raw.trim().replace(/^c_/i, '');
+  if (!/^[A-Za-z0-9_-]{6,64}$/.test(cleaned)) return '';
+  return cleaned;
+}
+
+function canonicalUrlKey(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return `${u.origin}${u.pathname}`.replace(/\/+$/, '').toLowerCase();
+  } catch {
+    return rawUrl.trim().toLowerCase();
+  }
+}
+
 export class GeminiAdapter implements PlatformAdapter {
   readonly id: PlatformId = 'gemini';
   readonly name = 'Google Gemini';
@@ -56,20 +71,41 @@ export class GeminiAdapter implements PlatformAdapter {
 
   discoverConversations(doc: Document, url: string): DiscoveredConversationSummary[] {
     const out: DiscoveredConversationSummary[] = [];
-    const seen = new Set<string>();
-    const addEntry = (id: string, title: string, href: string) => {
-      if (!id || seen.has(id)) return;
-      seen.add(id);
+    const seenIds = new Set<string>();
+    const seenUrls = new Set<string>();
+    const handledElements = new WeakSet<Element>();
+
+    const buildAccountPrefix = (): { origin: string; acctPrefix: string } => {
+      try {
+        const u = new URL(url);
+        const acctPrefix = u.pathname.match(/^(\/u\/\d+)/)?.[1] ?? '';
+        return { origin: u.origin, acctPrefix };
+      } catch {
+        return { origin: 'https://gemini.google.com', acctPrefix: '' };
+      }
+    };
+
+    const addEntry = (rawId: string, title: string, href: string) => {
+      const id = normalizeGeminiId(rawId);
+      if (!id) return;
+      const idKey = id.toLowerCase();
+      if (seenIds.has(idKey)) return;
+
       let fullUrl = href;
       try {
         fullUrl = href.startsWith('http') ? href : new URL(href, url).toString();
       } catch {
         /* keep raw */
       }
+      const urlKey = canonicalUrlKey(fullUrl);
+      if (seenUrls.has(urlKey)) return;
+
+      seenIds.add(idKey);
+      seenUrls.add(urlKey);
       out.push({
         id,
         platform: 'gemini',
-        title: title.trim() || id,
+        title: title.replace(/\s+/g, ' ').trim() || id,
         url: fullUrl,
       });
     };
@@ -85,32 +121,30 @@ export class GeminiAdapter implements PlatformAdapter {
       const href = a.getAttribute('href') || '';
       const m = href.match(/\/app\/([A-Za-z0-9_-]{4,})/);
       if (!m?.[1]) continue;
+      handledElements.add(a);
+      const container = a.closest('[data-test-id="conversation"], [data-conversation-id]');
+      if (container) handledElements.add(container);
       const titleEl = a.querySelector('.conversation-title, [data-test-id="conversation-title"]');
       const label = (titleEl?.textContent || a.getAttribute('aria-label') || a.textContent || '').trim();
       addEntry(m[1], label, href);
     }
 
-    // 2) Button/div sidebar items carrying jslog / data-conversation-id without href
+    // 2) Button/div sidebar items carrying data-conversation-id / jslog ONLY when Pass 1 didn't already capture them
+    const { origin, acctPrefix } = buildAccountPrefix();
     for (const item of Array.from(
       doc.querySelectorAll('[data-test-id="conversation"], [data-conversation-id]')
     )) {
-      const cid =
-        item.getAttribute('data-conversation-id') ||
-        (item.getAttribute('jslog') || '').match(/c_([A-Za-z0-9_-]{8,})/)?.[1] ||
-        '';
+      if (handledElements.has(item)) continue;
+      if (item.matches('a[href*="/app/"]') || item.querySelector('a[href*="/app/"]')) continue;
+      const dataAttr = item.getAttribute('data-conversation-id') || '';
+      const jslog = item.getAttribute('jslog') || '';
+      const jslogMatch = jslog.match(/(?:^|[\s;,["'])c_([A-Za-z0-9_-]{8,64})(?=$|[\s;,\]"'])/);
+      const rawCid = dataAttr || jslogMatch?.[1] || '';
+      const cid = normalizeGeminiId(rawCid);
       if (!cid) continue;
       const titleEl = item.querySelector('.conversation-title, [data-test-id="conversation-title"]');
       const label = (titleEl?.textContent || item.textContent || '').trim();
-      const baseOrigin = (() => {
-        try {
-          const u = new URL(url);
-          const acctPrefix = u.pathname.match(/^(\/u\/\d+)/)?.[1] ?? '';
-          return `${u.origin}${acctPrefix}/app/${cid}`;
-        } catch {
-          return `https://gemini.google.com/app/${cid}`;
-        }
-      })();
-      addEntry(cid, label, baseOrigin);
+      addEntry(cid, label, `${origin}${acctPrefix}/app/${cid}`);
     }
 
     // 3) Always include the currently open conversation even if the left sidebar is collapsed
@@ -118,6 +152,13 @@ export class GeminiAdapter implements PlatformAdapter {
     if (curMatch?.[1]) {
       const meta = this.inspectMetadata(doc, url);
       addEntry(curMatch[1], meta.title || curMatch[1], url);
+    }
+
+    // 4) Gemini renders desktop + mobile/overlay sidenavs: collapse an exactly repeated title sequence
+    if (out.length >= 2 && out.length % 2 === 0) {
+      const half = out.length / 2;
+      const same = out.slice(0, half).every((e, i) => e.title === out[i + half]!.title);
+      if (same) out.length = half;
     }
 
     return out;

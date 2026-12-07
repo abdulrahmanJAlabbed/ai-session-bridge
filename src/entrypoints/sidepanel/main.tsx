@@ -436,7 +436,19 @@ function SidePanelApp() {
         handlePermissionErrorResponse(discResp);
         throw new Error(discResp?.error || 'Could not discover conversations on this tab.');
       }
-      const list = (discResp.data?.conversations ?? []) as DiscoveredConversationSummary[];
+      const rawList = (discResp.data?.conversations ?? []) as DiscoveredConversationSummary[];
+      const seenKeys = new Set<string>();
+      const list = rawList.filter((c) => {
+        const key = `${c.id}|${c.url}`.toLowerCase();
+        const idKey = `id:${c.id}`.toLowerCase();
+        if (seenKeys.has(key) || seenKeys.has(idKey)) return false;
+        seenKeys.add(key);
+        seenKeys.add(idKey);
+        return true;
+      });
+      if (list.length !== rawList.length) {
+        appendLog(`Removed ${rawList.length - list.length} duplicate sidebar entr(ies).`);
+      }
       const discoveredProjects = discResp.data?.projects ?? [];
       for (const proj of discoveredProjects) {
         await library.saveProject(proj);

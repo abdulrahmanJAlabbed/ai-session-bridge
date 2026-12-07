@@ -110,6 +110,24 @@ describe('Priority 1 Adapters (Claude, Gemini, Grok — Strict Schema Verified)'
     expect(takeout[0]?.extractionReport?.completeness).toBe('complete');
   });
 
+  it('GeminiAdapter: discoverConversations never duplicates chats (anchor+jslog items, doubled desktop/overlay sidenavs)', () => {
+    const a = new GeminiAdapter();
+    const item = (id: string, title: string) =>
+      `<div data-test-id="conversation" jslog="1;c_${id};2"><a href="/app/${id}"><span class="conversation-title">${title}</span></a></div>`;
+    const doc = makeDoc(`<html><body>
+      <bard-sidenav>${item('aaaa1111bbbb', 'Greeting')}${item('cccc2222dddd', 'Roboflow Pricing')}</bard-sidenav>
+      <div class="overlay"><bard-sidenav>${item('aaaa1111bbbb', 'Greeting')}${item('cccc2222dddd', 'Roboflow Pricing')}</bard-sidenav></div>
+      <div data-conversation-id="eeee3333ffff">Other</div>
+    </body></html>`);
+    const found = a.discoverConversations(doc, 'https://gemini.google.com/app');
+    expect(found.map((f) => f.id)).toEqual(['aaaa1111bbbb', 'cccc2222dddd', 'eeee3333ffff']);
+    const repeated = makeDoc(`<html><body>
+      <a href="/app/id_one_0001">Greeting</a><a href="/app/id_two_0002">Pricing</a>
+      <a href="/app/id_three_003">Greeting</a><a href="/app/id_four_0004">Pricing</a>
+    </body></html>`);
+    expect(a.discoverConversations(repeated, 'https://gemini.google.com/app').length).toBe(2);
+  });
+
   it('GeminiAdapter: targets chat scroller (never left sidebar), strips UI chrome, handles repeated prompts & discovers chats', async () => {
     const a = new GeminiAdapter();
     const doc = makeDoc(`
