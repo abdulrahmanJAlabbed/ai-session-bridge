@@ -118,4 +118,62 @@ describe('ChatGptAdapter', () => {
     expect(out[0]?.messages.length).toBe(3);
     expect(out[0]?.branchGraph?.edges?.length).toBe(2);
   });
+
+  it('discovers standard chats, project-scoped chats (/g/g-p-.../c/...), custom GPT chats, Codex tasks & scrolls inner container', async () => {
+    const a = new ChatGptAdapter();
+    const doc = makeDoc(`
+      <html><head><title>Project Thread - ChatGPT</title></head><body>
+        <nav>
+          <a href="/c/std-111">Standard Thread</a>
+          <a href="/g/g-p-proj999-vision/project">Vision Project</a>
+          <a href="/g/g-p-proj999-vision/c/projchat-222">Project Thread</a>
+          <a href="/g/g-gpt777/c/gptchat-333">Custom GPT Thread</a>
+          <a href="/codex/tasks/task_444">Codex Refactor Task</a>
+        </nav>
+        <main id="outer-main">
+          <div id="inner-chat" style="overflow-y: auto;">
+            <div data-message-author-role="user"><p>Optimize dataset pipeline</p></div>
+            <div data-message-author-role="assistant"><p>Use WebDataset shards.</p></div>
+          </div>
+          <div id="prompt-textarea" contenteditable="true"></div>
+        </main>
+      </body></html>
+    `);
+
+    const outerMain = doc.querySelector('#outer-main') as HTMLElement;
+    Object.defineProperty(outerMain, 'scrollHeight', { get: () => 500, configurable: true });
+    Object.defineProperty(outerMain, 'clientHeight', { get: () => 500, configurable: true });
+
+    const inner = doc.querySelector('#inner-chat') as HTMLElement;
+    let innerTop = 800;
+    let innerScrollTouches = 0;
+    Object.defineProperty(inner, 'scrollHeight', { get: () => 1400, configurable: true });
+    Object.defineProperty(inner, 'clientHeight', { get: () => 500, configurable: true });
+    Object.defineProperty(inner, 'scrollTop', {
+      get: () => innerTop,
+      set: (v: number) => {
+        innerScrollTouches += 1;
+        innerTop = Math.max(0, Math.min(900, v));
+      },
+      configurable: true,
+    });
+
+    const convs = a.discoverConversations(doc, 'https://chatgpt.com/g/g-p-proj999-vision/c/projchat-222');
+    expect(convs.map((c) => c.id)).toEqual(['std-111', 'projchat-222', 'gptchat-333', 'codex_task_444']);
+    expect(convs.find((c) => c.id === 'projchat-222')?.projectId).toBe('g-p-proj999-vision');
+
+    const projs = a.discoverProjects(doc, 'https://chatgpt.com/g/g-p-proj999-vision/project');
+    expect(projs.some((p) => p.id === 'g-p-proj999-vision' && p.title === 'Vision Project')).toBe(true);
+
+    const extracted = await a.extractConversation({
+      doc,
+      url: 'https://chatgpt.com/g/g-p-proj999-vision/c/projchat-222',
+      stepDelayMs: 0,
+    });
+    expect(innerScrollTouches).toBeGreaterThan(0);
+    expect(extracted.projectId).toBe('g-p-proj999-vision');
+    expect(extracted.title).toBe('Project Thread');
+    expect(extracted.messages.length).toBe(2);
+    expect(extracted.extractionReport?.warnings?.some((w) => w.startsWith('[scroll]'))).toBe(true);
+  });
 });

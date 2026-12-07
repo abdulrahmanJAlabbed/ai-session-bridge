@@ -1,4 +1,5 @@
 import { escapeHtml } from './security';
+import { sanitizeSafeFilename } from '@/core/extraction/dom-parser';
 import type { ContentBlock, NormalizedConversation } from '@/core/schema';
 
 function blockToPlainText(b: ContentBlock): string {
@@ -55,6 +56,9 @@ export function formatConversationMarkdown(conv: NormalizedConversation): string
     '',
   ];
 
+  const mediaById = new Map((conv.media ?? []).map((m) => [m.id, m]));
+  const attById = new Map((conv.attachments ?? []).map((a) => [a.id, a]));
+
   for (const m of conv.messages) {
     const modelTag = m.authorModel ? ` (${m.authorModel})` : '';
     const branchTag = m.siblingIndex !== undefined ? ` [branch #${m.siblingIndex}]` : '';
@@ -96,6 +100,31 @@ export function formatConversationMarkdown(conv: NormalizedConversation): string
         case 'text':
           lines.push(b.text, '');
           break;
+        case 'image_ref': {
+          const media = mediaById.get(b.mediaId);
+          const alt = String(media?.rawMeta?.alt || media?.filename || b.mediaId).replace(/[\r\n\]]+/g, ' ');
+          if (
+            (media?.recoveryStatus === 'original_recovered' || media?.recoveryStatus === 'visual_capture_only') &&
+            media.filename
+          ) {
+            const safe = sanitizeSafeFilename(media.filename, `${b.mediaId}.png`);
+            lines.push(`![${alt}](media/${safe})`, '');
+          } else if (media?.url && /^https?:\/\//i.test(media.url)) {
+            lines.push(`![${alt}](${media.url}) *(status: ${media.recoveryStatus})*`, '');
+          } else {
+            lines.push(`[Image: ${b.mediaId} (${media?.recoveryStatus ?? 'metadata_only'})]`, '');
+          }
+          break;
+        }
+        case 'attachment_ref': {
+          const att = attById.get(b.attachmentId);
+          if (att?.recoveryStatus === 'original_recovered' && att.safeFilename) {
+            lines.push(`[Attachment: ${att.originalFilename}](attachments/${att.safeFilename})`, '');
+          } else {
+            lines.push(`[Attachment: ${att?.originalFilename ?? b.attachmentId} (${att?.recoveryStatus ?? 'metadata_only'})]`, '');
+          }
+          break;
+        }
         default:
           lines.push(blockToPlainText(b), '');
       }
@@ -114,6 +143,21 @@ export function formatConversationMarkdown(conv: NormalizedConversation): string
     lines.push('## Attachments', '');
     for (const a of conv.attachments ?? []) {
       lines.push(`- \`${a.originalFilename}\` (${a.origin}, status: **${a.recoveryStatus}**${a.sha256 ? `, sha256: \`${a.sha256.slice(0, 12)}\`` : ''})`);
+    }
+    lines.push('');
+  }
+
+  if ((conv.media?.length ?? 0) > 0) {
+    lines.push('## Media & Images', '');
+    for (const med of conv.media ?? []) {
+      const safe = med.filename ? sanitizeSafeFilename(med.filename, `${med.id}.png`) : undefined;
+      const link =
+        (med.recoveryStatus === 'original_recovered' || med.recoveryStatus === 'visual_capture_only') && safe
+          ? `[${med.filename}](media/${safe})`
+          : `\`${med.filename || med.id}\``;
+      lines.push(
+        `- ${link} (${med.kind}, ${med.mimeType ?? 'unknown'}, status: **${med.recoveryStatus}**${med.sizeBytes ? `, ${Math.round(med.sizeBytes / 1024)} KB` : ''})`
+      );
     }
     lines.push('');
   }

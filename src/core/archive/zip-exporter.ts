@@ -146,6 +146,18 @@ export async function buildSessionArchiveZip(input: ZipInput): Promise<BuiltArch
     if (proj.instructions) {
       addText(`projects/${slug}/instructions.md`, proj.instructions);
     }
+    if (Array.isArray(proj.rawMeta?.docs)) {
+      const seenDocNames = new Set<string>();
+      for (let i = 0; i < (proj.rawMeta!.docs as Array<Record<string, unknown>>).length; i += 1) {
+        const d = (proj.rawMeta!.docs as Array<Record<string, unknown>>)[i]!;
+        const content = typeof d.content === 'string' ? d.content : '';
+        if (!content) continue;
+        let docName = sanitizeSafeFilename(typeof d.name === 'string' ? d.name : `doc_${i + 1}.txt`, `doc_${i + 1}.txt`);
+        if (seenDocNames.has(docName)) docName = `${i + 1}_${docName}`;
+        seenDocNames.add(docName);
+        addText(`projects/${slug}/knowledge/${docName}`, content);
+      }
+    }
   }
 
   // Conversations
@@ -176,6 +188,46 @@ export async function buildSessionArchiveZip(input: ZipInput): Promise<BuiltArch
             addText(`${base}/artifacts/${safeTitle}_r${rev.revision}.${ext}`, rev.content);
           }
         }
+      }
+    }
+
+    // Write human-readable copies of downloaded media & attachments inside each conversation folder
+    if ((conv.media?.length ?? 0) > 0) {
+      const savedMediaNames = new Set<string>();
+      let exportedMediaCount = 0;
+      for (const med of conv.media ?? []) {
+        if (!med.sha256) continue;
+        const raw = blobs.getBlob(med.sha256);
+        if (!raw) continue;
+        let safeName = sanitizeSafeFilename(med.filename || `${med.id}.png`, `${med.id}.png`);
+        if (savedMediaNames.has(safeName)) {
+          const dot = safeName.lastIndexOf('.');
+          safeName =
+            dot > 0
+              ? `${safeName.slice(0, dot)}_${med.sha256.slice(0, 6)}${safeName.slice(dot)}`
+              : `${safeName}_${med.sha256.slice(0, 6)}`;
+        }
+        savedMediaNames.add(safeName);
+        addBytes(`${base}/media/${safeName}`, raw);
+        exportedMediaCount += 1;
+      }
+      if (exportedMediaCount > 0) {
+        addText(`${base}/media/index.json`, JSON.stringify(conv.media, null, 2));
+      }
+    }
+
+    if ((conv.attachments?.length ?? 0) > 0) {
+      const savedAttNames = new Set<string>();
+      for (const att of conv.attachments ?? []) {
+        if (!att.sha256) continue;
+        const raw = blobs.getBlob(att.sha256);
+        if (!raw) continue;
+        let safeName = sanitizeSafeFilename(att.safeFilename || att.originalFilename, att.id);
+        if (savedAttNames.has(safeName)) {
+          safeName = `${att.sha256.slice(0, 6)}_${safeName}`;
+        }
+        savedAttNames.add(safeName);
+        addBytes(`${base}/attachments/${safeName}`, raw);
       }
     }
   }

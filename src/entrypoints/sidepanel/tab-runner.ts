@@ -2,11 +2,14 @@ import { PLATFORM_REGISTRY, detectPlatformFromUrl } from '@/core/capabilities/re
 import type { DiscoveredConversationSummary } from '@/core/adapters/types';
 import type { AdapterDiagnosticReport, NormalizedConversation, NormalizedProject } from '@/core/schema';
 
+import type { CapturedBlobPayload, ExpandedDiscoverResult } from '@/entrypoints/extractor';
+
 export interface DirectExtractPayload {
   platform: string;
   surface: string;
   conversation: NormalizedConversation;
   projects: NormalizedProject[];
+  capturedBlobs?: CapturedBlobPayload[];
 }
 
 export interface DirectDiscoverPayload {
@@ -149,6 +152,117 @@ export async function discoverActiveTabDirect(tabId?: number): Promise<{ tabId: 
   return { tabId: tab.id!, data };
 }
 
+/**
+ * Full discovery across sidebars, "Show more" buttons, Claude's "View all" (/recents),
+ * and ChatGPT/Claude Project pages (so chats hidden past the top 20 or inside Projects are found).
+ */
+export async function discoverAllChatsDirect(
+  tabId: number | undefined,
+  opts: {
+    isAborted?: () => boolean;
+    onStage?: (stage: string, detail: string) => void;
+    includeProjects?: boolean;
+  } = {}
+): Promise<{ tabId: number; data: DirectDiscoverPayload }> {
+  const tab = await resolveTab(tabId);
+  const tid = tab.id!;
+  await ensureExtractorInjectedDirect(tid);
+
+  opts.onStage?.('discover', 'Scanning sidebar & expanding chat list...');
+  const first = (await withTimeout(
+    chrome.scripting.executeScript({
+      target: { tabId: tid },
+      func: () => window.__AI_SESSION_BRIDGE_EXTRACTOR__?.expandAndDiscover(),
+    }),
+    25_000,
+    'Expand sidebar'
+  ))[0]?.result as ExpandedDiscoverResult | undefined;
+
+  if (!first) throw new Error('Extractor did not return discovery results.');
+
+  const convMap = new Map<string, DiscoveredConversationSummary>();
+  const projMap = new Map<string, NormalizedProject>();
+  const merge = (res?: ExpandedDiscoverResult) => {
+    if (!res) return;
+    for (const c of res.conversations ?? []) {
+      const k = c.id.toLowerCase();
+      if (!convMap.has(k)) convMap.set(k, c);
+    }
+    for (const p of res.projects ?? []) {
+      const existing = projMap.get(p.id);
+      if (!existing || (!existing.instructions && p.instructions) || (!existing.fileRefs?.length && p.fileRefs?.length)) {
+        projMap.set(p.id, p);
+      }
+    }
+  };
+  merge(first);
+
+  // Follow Claude's "View all" (/recents) automatically so all chats beyond the sidebar's top ~20 are discovered
+  if (first.viewAllUrl && !opts.isAborted?.()) {
+    opts.onStage?.('view-all', `Opening "View all" (${new URL(first.viewAllUrl).pathname}) to discover remaining chats...`);
+    try {
+      const navDone = waitForTabCompleteDirect(tid, 15_000, opts.isAborted);
+      await chrome.tabs.update(tid, { url: first.viewAllUrl });
+      await navDone;
+      await sleep(1100);
+      if (!opts.isAborted?.()) {
+        await ensureExtractorInjectedDirect(tid);
+        const expanded = (await withTimeout(
+          chrome.scripting.executeScript({
+            target: { tabId: tid },
+            func: () => window.__AI_SESSION_BRIDGE_EXTRACTOR__?.expandAndDiscover(),
+          }),
+          30_000,
+          'Expand View all'
+        ))[0]?.result as ExpandedDiscoverResult | undefined;
+        merge(expanded);
+        opts.onStage?.('view-all', `Discovered ${convMap.size} total chat(s) after expanding View all.`);
+      }
+    } catch {
+      /* keep sidebar list if /recents fails */
+    }
+  }
+
+  // Optionally inspect discovered ChatGPT / Claude Project pages (up to 8) to capture project instructions + project-scoped chats
+  if (opts.includeProjects !== false && !opts.isAborted?.()) {
+    const projectUrls = Array.from(new Set(first.projectUrls ?? [])).slice(0, 8);
+    for (let i = 0; i < projectUrls.length; i += 1) {
+      if (opts.isAborted?.()) break;
+      const pUrl = projectUrls[i]!;
+      opts.onStage?.('projects', `Scanning project ${i + 1}/${projectUrls.length} (${new URL(pUrl).pathname})...`);
+      try {
+        const navDone = waitForTabCompleteDirect(tid, 12_000, opts.isAborted);
+        await chrome.tabs.update(tid, { url: pUrl });
+        await navDone;
+        await sleep(900);
+        if (opts.isAborted?.()) break;
+        await ensureExtractorInjectedDirect(tid);
+        const projRes = (await withTimeout(
+          chrome.scripting.executeScript({
+            target: { tabId: tid },
+            func: () => window.__AI_SESSION_BRIDGE_EXTRACTOR__?.expandAndDiscover(),
+          }),
+          15_000,
+          'Scan project'
+        ))[0]?.result as ExpandedDiscoverResult | undefined;
+        merge(projRes);
+      } catch {
+        /* continue with remaining projects */
+      }
+    }
+  }
+
+  return {
+    tabId: tid,
+    data: {
+      platform: first.platform,
+      surface: first.surface,
+      conversations: Array.from(convMap.values()),
+      projects: Array.from(projMap.values()),
+    },
+  };
+}
+
 export async function diagnoseActiveTabDirect(tabId?: number): Promise<AdapterDiagnosticReport> {
   const tab = await resolveTab(tabId);
   await ensureExtractorInjectedDirect(tab.id!);
@@ -228,7 +342,7 @@ async function waitForTranscriptHydrationDirect(
         tabId,
         () => {
           const nodes = document.querySelectorAll(
-            'user-query, model-response, [data-message-author-role], [data-testid*="conversation-turn"], [data-testid*="message"], article'
+            'user-query, model-response, [data-testid="user-message"], .font-claude-response, .font-claude-message, [data-is-streaming], [data-message-author-role], [data-testid*="conversation-turn"], [data-testid*="message"], article'
           );
           for (const el of Array.from(nodes)) {
             if ((el.textContent || '').trim().length > 0) return true;
@@ -379,6 +493,44 @@ export async function openAndExtractChatDirect(
   const label = `[${index + 1}/${total}] ${item.title || item.id}`;
   const t0 = Date.now();
   const tab = await ensureExtractorInjectedDirect(tabId);
+
+  // Tier 1 (Claude API-first): directly fetches full conversation tree, artifacts, reconstructed
+  // workspace code files, binary attachments, Claude Code sessions & Claude Design projects without
+  // reloading or losing offscreen turns (falls back to Tier 2 cursor-click + DOM scroll if unavailable).
+  if (targetPlatform === 'claude' && (tab.url || '').includes('claude.ai')) {
+    opts.onStage?.('api', `Fetching "${item.title || item.id}" via Claude API (messages, artifacts & files)...`);
+    try {
+      const apiRes = (
+        await withTimeout(
+          chrome.scripting.executeScript({
+            target: { tabId },
+            args: [item.id, parsedUrl.toString(), label],
+            func: (id: string, u: string, lbl: string) =>
+              window.__AI_SESSION_BRIDGE_EXTRACTOR__?.extractItemViaApi(id, u, lbl),
+          }),
+          45_000,
+          'Claude API extract'
+        )
+      )[0]?.result as DirectExtractPayload | null | undefined;
+      if (opts.isAborted?.()) throw new Error('__STOPPED_BY_USER__');
+      if (apiRes?.conversation) {
+        const tDone = Date.now();
+        return {
+          data: apiRes,
+          method: 'claude-api',
+          openMs: 0,
+          hydrateMs: 0,
+          extractMs: tDone - t0,
+        };
+      }
+    } catch (e) {
+      if ((e instanceof Error && e.message === '__STOPPED_BY_USER__') || opts.isAborted?.()) {
+        throw new Error('__STOPPED_BY_USER__');
+      }
+      opts.onStage?.('fallback', 'Claude API unavailable for this item — falling back to sidebar click + scroll...');
+    }
+  }
+
   let method = 'already-open';
 
   if (canonicalPathUrl(tab.url || '') !== canonicalPathUrl(parsedUrl.toString())) {

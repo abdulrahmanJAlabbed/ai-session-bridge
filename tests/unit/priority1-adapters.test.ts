@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { ClaudeAdapter, importClaudeOfficialExport } from '@/core/adapters/claude';
+import {
+  convertClaudeApiConversation,
+  reconstructClaudeWorkspaceFiles,
+  resolveClaudeActiveBranch,
+} from '@/core/adapters/claude-api';
 import { GeminiAdapter, importGeminiTakeoutExport } from '@/core/adapters/gemini';
 import { GrokAdapter } from '@/core/adapters/grok';
 import { validateConversation } from '@/core/schema';
@@ -83,6 +88,159 @@ describe('Priority 1 Adapters (Claude, Gemini, Grok — Strict Schema Verified)'
     ]);
     expect(imported[0]?.extractionReport?.completeness).toBe('complete');
     expect(imported[0]?.messages[0]?.role).toBe('user');
+  });
+
+  it('ClaudeAdapter: scrolls inner transcript container (never fixed <main>), captures modern .font-claude-response assistant turns, files & /code /design links', async () => {
+    const a = new ClaudeAdapter();
+    const doc = makeDoc(`
+      <html><head><title>Skin lesion model - Claude</title></head><body>
+        <nav>
+          <a href="/recents">View all</a>
+          <a href="/chat/aaaaaaaa-1111-2222-3333-444444444444">Skin lesion model</a>
+          <a href="/code/session_abc123">Claude Code Web Task</a>
+          <a href="/design/design_xyz789">Claude Design Board</a>
+          <a href="/project/proj_001">Medical Vision</a>
+        </nav>
+        <main id="outer-main">
+          <div id="inner-scroller" style="overflow-y: auto;">
+            <div data-testid="user-message"><p>Fix class imbalance in training</p><div data-testid="file-thumbnail">train_metrics.csv</div></div>
+            <div data-is-streaming="false"><div class="font-claude-response"><p>Use focal loss and stratified sampling.</p><pre><code class="language-python">loss = FocalLoss(gamma=2.0)</code></pre></div></div>
+            <div data-testid="user-message"><p>Show augmentation config</p></div>
+            <div data-is-streaming="false"><div class="font-claude-response"><p>Apply random horizontal flip and stain normalization.</p></div></div>
+          </div>
+          <div data-testid="chat-input" contenteditable="true"></div>
+        </main>
+      </body></html>
+    `);
+
+    const outerMain = doc.querySelector('#outer-main') as HTMLElement;
+    let mainScrollTouches = 0;
+    Object.defineProperty(outerMain, 'scrollHeight', { get: () => 600, configurable: true });
+    Object.defineProperty(outerMain, 'clientHeight', { get: () => 600, configurable: true });
+    Object.defineProperty(outerMain, 'scrollTop', {
+      get: () => 0,
+      set: () => {
+        mainScrollTouches += 1;
+      },
+      configurable: true,
+    });
+
+    const inner = doc.querySelector('#inner-scroller') as HTMLElement;
+    let innerTop = 1200;
+    let innerScrollTouches = 0;
+    Object.defineProperty(inner, 'scrollHeight', { get: () => 1800, configurable: true });
+    Object.defineProperty(inner, 'clientHeight', { get: () => 600, configurable: true });
+    Object.defineProperty(inner, 'scrollTop', {
+      get: () => innerTop,
+      set: (v: number) => {
+        innerScrollTouches += 1;
+        innerTop = Math.max(0, Math.min(1200, v));
+      },
+      configurable: true,
+    });
+
+    const conv = await a.extractConversation({
+      doc,
+      url: 'https://claude.ai/chat/aaaaaaaa-1111-2222-3333-444444444444',
+      stepDelayMs: 0,
+    });
+    expect(() => validateConversation(conv)).not.toThrow();
+    // Outer non-scrolling <main> must NOT be scrolled; inner scroller MUST be scrolled & restored!
+    expect(mainScrollTouches).toBe(0);
+    expect(innerScrollTouches).toBeGreaterThan(0);
+    expect(innerTop).toBe(1200);
+    // All 4 turns (2 user + 2 modern assistant .font-claude-response) captured with ZERO double-counting!
+    expect(conv.messages.length).toBe(4);
+    expect(conv.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'assistant']);
+    expect(conv.messages[1]?.blocks.some((b) => b.type === 'code' && b.language === 'python')).toBe(true);
+    // Clean title without " - Claude" suffix
+    expect(conv.title).toBe('Skin lesion model');
+    // File thumbnail chip captured as attachment
+    expect(conv.attachments?.some((att) => att.originalFilename.includes('train_metrics.csv'))).toBe(true);
+    // Scroll debug log attached
+    expect(conv.extractionReport?.warnings?.some((w) => w.startsWith('[scroll]'))).toBe(true);
+
+    // Discovers /chat, /code, /design & /project cleanly
+    const discovered = a.discoverConversations(doc, 'https://claude.ai/chat/aaaaaaaa-1111-2222-3333-444444444444');
+    expect(discovered.map((d) => d.id)).toContain('aaaaaaaa-1111-2222-3333-444444444444');
+    expect(discovered.map((d) => d.id)).toContain('code_session_abc123');
+    expect(discovered.map((d) => d.id)).toContain('design_design_xyz789');
+    expect(a.discoverProjects(doc, 'https://claude.ai/chat/aaaaaaaa-1111-2222-3333-444444444444')[0]?.id).toBe('proj_001');
+  });
+
+  it('ClaudeApi: reconstructs active branch, thinking, 3 artifact formats, Write/Edit workspace files & file_deliveries', () => {
+    const rawApi = {
+      uuid: 'conv-claude-api-001',
+      name: 'Derm Classifier Pipeline',
+      project_uuid: 'proj-derm-01',
+      model: 'claude-sonnet-4-5',
+      current_leaf_message_uuid: 'm3',
+      chat_messages: [
+        {
+          uuid: 'm1',
+          parent_message_uuid: null,
+          sender: 'human',
+          content: [{ type: 'text', text: 'Build train.py and refine it.' }],
+          attachments: [
+            { file_name: 'dataset.csv', file_size: 42, file_type: 'text/csv', extracted_content: 'id,label\n1,benign' },
+          ],
+        },
+        {
+          uuid: 'm2_alt',
+          parent_message_uuid: 'm1',
+          sender: 'assistant',
+          content: [{ type: 'text', text: 'Abandoned sibling branch reply.' }],
+        },
+        {
+          uuid: 'm2',
+          parent_message_uuid: 'm1',
+          sender: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'Check class weights carefully.', summaries: [{ summary: 'Weighed loss' }] },
+            {
+              type: 'text',
+              text: 'Created initial script.\n<antArtifact title="Notes" language="markdown"># Training Notes</antArtifact>',
+            },
+            {
+              type: 'tool_use',
+              name: 'create_file',
+              input: { path: '/home/claude/train.py', file_text: 'lr = 1e-3\nepochs = 10\n' },
+              display_content: { type: 'code_block', filename: 'train.py', language: 'python', code: 'lr = 1e-3\nepochs = 10\n' },
+            },
+          ],
+          file_deliveries: [{ file_uuid: 'f-uuid-999', path: '/mnt/user-data/outputs/metrics.png' }],
+        },
+        {
+          uuid: 'm3',
+          parent_message_uuid: 'm2',
+          sender: 'assistant',
+          content: [
+            {
+              type: 'tool_use',
+              name: 'str_replace',
+              input: { path: '/home/claude/train.py', old_str: 'epochs = 10', new_str: 'epochs = 25' },
+            },
+            { type: 'text', text: 'Updated epochs to 25.' },
+          ],
+        },
+      ],
+    };
+
+    const branch = resolveClaudeActiveBranch(rawApi);
+    expect(branch.map((m) => m.uuid)).toEqual(['m1', 'm2', 'm3']);
+
+    const ws = reconstructClaudeWorkspaceFiles(branch);
+    expect(ws.get('train.py')).toBe('lr = 1e-3\nepochs = 25\n');
+
+    const { conversation, fileRefs } = convertClaudeApiConversation(rawApi);
+    expect(() => validateConversation(conversation)).not.toThrow();
+    expect(conversation.messages.length).toBe(3);
+    expect(conversation.branchGraph?.nodes.length).toBe(4);
+    expect(conversation.messages[1]?.blocks.some((b) => b.type === 'thinking')).toBe(true);
+    // Artifacts include Notes (<antArtifact>), dataset.csv attachment, initial train.py & edited train.py
+    expect(conversation.artifacts?.some((a) => a.title === 'Notes')).toBe(true);
+    expect(conversation.artifacts?.some((a) => a.title === 'train.py' && a.revisions[0]?.content?.includes('epochs = 25'))).toBe(true);
+    expect(fileRefs.some((f) => f.uuid === 'f-uuid-999' && f.name === 'metrics.png')).toBe(true);
   });
 
   it('GeminiAdapter: extracts custom web components, Gems, Canvas & Google Takeout export', async () => {

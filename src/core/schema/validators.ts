@@ -89,6 +89,7 @@ export const NormalizedAttachmentSchema = z.object({
   recoveryStatus: RecoveryStatusSchema,
   version: z.number().optional(),
   sourceUrlAllowlisted: z.boolean().optional(),
+  blobPath: z.string().optional(),
   rawMeta: z.record(z.unknown()).optional(),
 });
 
@@ -114,8 +115,11 @@ export const NormalizedArtifactSchema = z.object({
 export const NormalizedMediaSchema = z.object({
   id: z.string(),
   kind: z.enum(['image','audio','video']),
+  filename: z.string().optional(),
   mimeType: z.string().optional(),
+  sizeBytes: z.number().nonnegative().optional(),
   sha256: z.string().optional(),
+  blobPath: z.string().optional(),
   url: z.string().optional(),
   voiceOrigin: z.enum(['platform_native','local_tts','user_mic']).optional(),
   recoveryStatus: RecoveryStatusSchema.optional(),

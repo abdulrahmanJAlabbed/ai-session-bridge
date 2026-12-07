@@ -83,6 +83,7 @@ export interface NormalizedAttachment {
   recoveryStatus: RecoveryStatus;
   version?: number;
   sourceUrlAllowlisted?: boolean;
+  blobPath?: string;
   rawMeta?: Record<string, unknown>;
 }
 
@@ -108,8 +109,11 @@ export interface NormalizedArtifact {
 export interface NormalizedMedia {
   id: string;
   kind: 'image' | 'audio' | 'video';
+  filename?: string;
   mimeType?: string;
+  sizeBytes?: number;
   sha256?: string;
+  blobPath?: string;
   url?: string;
   voiceOrigin?: 'platform_native' | 'local_tts' | 'user_mic';
   recoveryStatus?: RecoveryStatus;

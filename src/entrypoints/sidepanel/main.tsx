@@ -67,13 +67,14 @@ import {
   canRunDirectScripting,
   cancelTabExtractionDirect,
   diagnoseActiveTabDirect,
-  discoverActiveTabDirect,
+  discoverAllChatsDirect,
   extractTabDirect,
   getActiveTabDirect,
   hidePageOverlayDirect,
   navigateTabDirect,
   openAndExtractChatDirect,
 } from './tab-runner';
+import type { CapturedBlobPayload } from '@/entrypoints/extractor';
 
 declare const __BUILD_ID__: string;
 
@@ -86,13 +87,117 @@ const ALL_AI_PLATFORMS = listPlatformsByPriority();
 const ALL_AI_ORIGINS = Array.from(new Set(ALL_AI_PLATFORMS.flatMap((p) => p.optionalHostPermissions)));
 const QUICK_GRANT_PLATFORMS: PlatformId[] = ['gemini', 'chatgpt', 'claude', 'grok'];
 
-function downloadBlob(blob: Blob, filename: string): void {
+function slugifyForFilename(raw: string, maxLen = 48): string {
+  const cleaned = raw
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0600-\u06ff]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, maxLen)
+    .replace(/-+$/g, '');
+  return cleaned || 'session';
+}
+
+function buildExportFilename(targets: NormalizedConversation[], ext: string): string {
+  const date = new Date().toISOString().slice(0, 10);
+  if (targets.length === 1) {
+    const c = targets[0]!;
+    const slug = slugifyForFilename(c.title || c.id);
+    return `${c.platform}-${slug}-${date}.${ext}`;
+  }
+  const platforms = Array.from(new Set(targets.map((t) => t.platform)));
+  const prefix = platforms.length === 1 ? platforms[0]! : 'ai-session-bridge';
+  return `${prefix}-${targets.length}-chats-${date}.${ext}`;
+}
+
+function downloadBlob(blob: Blob, filename: string, promptSaveAs = true): void {
   const url = URL.createObjectURL(blob);
+  if (typeof chrome !== 'undefined' && chrome.downloads?.download) {
+    chrome.downloads.download(
+      { url, filename, saveAs: promptSaveAs, conflictAction: 'uniquify' },
+      (downloadId) => {
+        if (chrome.runtime.lastError || downloadId === undefined) {
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = filename;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 10_000);
+          return;
+        }
+        const onChanged = (delta: chrome.downloads.DownloadDelta) => {
+          if (
+            delta.id === downloadId &&
+            (delta.state?.current === 'complete' || delta.state?.current === 'interrupted')
+          ) {
+            chrome.downloads.onChanged.removeListener(onChanged);
+            URL.revokeObjectURL(url);
+          }
+        };
+        chrome.downloads.onChanged?.addListener(onChanged);
+        setTimeout(() => {
+          chrome.downloads.onChanged?.removeListener(onChanged);
+          URL.revokeObjectURL(url);
+        }, 300_000);
+      }
+    );
+    return;
+  }
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+function base64ToUint8Array(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+async function persistCapturedBlobs(
+  conv: NormalizedConversation,
+  capturedBlobs: CapturedBlobPayload[] | undefined
+): Promise<number> {
+  if (!capturedBlobs || capturedBlobs.length === 0) return 0;
+  let saved = 0;
+  const mediaById = new Map((conv.media ?? []).map((m) => [m.id, m]));
+  const attById = new Map((conv.attachments ?? []).map((a) => [a.id, a]));
+  for (const item of capturedBlobs) {
+    try {
+      const bytes = base64ToUint8Array(item.base64);
+      const res = await library.saveBlob(bytes, item.mimeType, item.filename);
+      if (item.mediaId) {
+        const med = mediaById.get(item.mediaId);
+        if (med) {
+          med.sha256 = res.sha256;
+          med.blobPath = res.blobPath;
+          med.sizeBytes = res.sizeBytes;
+          med.filename = item.filename;
+          med.mimeType = item.mimeType;
+          med.recoveryStatus = item.recoveryStatus ?? 'original_recovered';
+        }
+      }
+      if (item.attachmentId) {
+        const att = attById.get(item.attachmentId);
+        if (att) {
+          att.sha256 = res.sha256;
+          att.blobPath = res.blobPath;
+          att.sizeBytes = res.sizeBytes;
+          att.mimeType = item.mimeType;
+          att.recoveryStatus = item.recoveryStatus ?? 'original_recovered';
+        }
+      }
+      saved += 1;
+    } catch {
+      /* ignore malformed individual blob */
+    }
+  }
+  return saved;
 }
 
 function previewMessageText(msg: NormalizedMessage | undefined): string {
@@ -165,6 +270,7 @@ function SidePanelApp() {
   // Extract controls
   const [exportFormat, setExportFormat] = useState<ExportFormat>('zip');
   const [redactSecretsEnabled, setRedactSecretsEnabled] = useState<boolean>(true);
+  const [autoSaveZip, setAutoSaveZip] = useState<boolean>(true);
   const [extractMode, setExtractMode] = useState<'current' | 'selected' | 'project' | 'bulk'>('current');
 
   // Archive search controls
@@ -236,12 +342,15 @@ function SidePanelApp() {
       }
       await refreshLibrary();
       if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-        chrome.storage.local.get(['brainOsPolicy'], (res) => {
+        chrome.storage.local.get(['brainOsPolicy', 'autoSaveZip'], (res) => {
           if (res?.brainOsPolicy) {
             setBridgePolicy({
               ...DEFAULT_BRAIN_OS_POLICY,
               ...(res.brainOsPolicy as Partial<BrainOsPermissionPolicy>),
             });
+          }
+          if (typeof res?.autoSaveZip === 'boolean') {
+            setAutoSaveZip(res.autoSaveZip);
           }
         });
       }
@@ -376,6 +485,7 @@ function SidePanelApp() {
       let data: {
         conversation: NormalizedConversation;
         projects?: import('@/core/schema').NormalizedProject[];
+        capturedBlobs?: CapturedBlobPayload[];
       };
 
       if (canRunDirectScripting()) {
@@ -406,6 +516,7 @@ function SidePanelApp() {
       }
 
       const conv = data.conversation;
+      const savedBlobs = await persistCapturedBlobs(conv, data.capturedBlobs);
       const scrollLogs = (conv.extractionReport?.warnings ?? []).filter((w) => w.startsWith('[scroll]'));
       for (const l of scrollLogs) appendLog(l);
 
@@ -426,11 +537,22 @@ function SidePanelApp() {
         setStatusMessage('');
       } else {
         setStatusMessage(
-          `Extracted "${conv.title || conv.id}" — ${conv.messages.length} message(s), ${conv.artifacts?.length ?? 0} artifact(s) (${conv.extractionReport?.completeness ?? 'unverified'}).`
+          `Extracted "${conv.title || conv.id}" — ${conv.messages.length} msg(s), ${conv.artifacts?.length ?? 0} artifact(s), ${savedBlobs} image/file(s) (${conv.extractionReport?.completeness ?? 'unverified'}).`
         );
         appendLog(
-          `Done: saved "${conv.title || conv.id}" (${conv.messages.length} msgs, completeness=${conv.extractionReport?.completeness ?? 'unverified'}).`
+          `Done: saved "${conv.title || conv.id}" (${conv.messages.length} msgs, ${conv.artifacts?.length ?? 0} artifacts, ${savedBlobs} blobs, completeness=${conv.extractionReport?.completeness ?? 'unverified'}).`
         );
+        if (autoSaveZip) {
+          const built = await buildSessionArchiveZip({
+            conversations: [conv],
+            projects: library.listProjects(),
+            blobs: library.getBlobStore(),
+            redactSecretsEnabled,
+          });
+          const fname = buildExportFilename([conv], 'zip');
+          downloadBlob(new Blob([built.zipBytes as BlobPart], { type: 'application/zip' }), fname, true);
+          appendLog(`Opened Save As dialog for ${fname} (${built.filesCount} files).`);
+        }
       }
     } catch (err) {
       if (err instanceof TabPermissionError) {
@@ -501,7 +623,14 @@ function SidePanelApp() {
     };
 
     try {
-      const { tabId, data: discData } = await discoverActiveTabDirect(targetTabId);
+      const { tabId, data: discData } = await discoverAllChatsDirect(targetTabId, {
+        isAborted: () => bulkAbortRef.current,
+        includeProjects: true,
+        onStage: (stage, detail) => {
+          setStatusMessage(`[${stage}] ${detail}`);
+          appendLog(`  · ${stage}: ${detail}`);
+        },
+      });
       bulkTabIdRef.current = tabId;
 
       const rawList = (discData.conversations ?? []) as DiscoveredConversationSummary[];
@@ -540,8 +669,10 @@ function SidePanelApp() {
       setActiveTab('jobs');
 
       let totalMsgs = 0;
+      let totalBlobs = 0;
       let completed = 0;
       let failed = 0;
+      const extractedThisRun: NormalizedConversation[] = [];
 
       for (let i = 0; i < list.length; i += 1) {
         if (bulkAbortRef.current) {
@@ -580,18 +711,28 @@ function SidePanelApp() {
           });
 
           const conv = res.data.conversation;
-          if (!conv.title || conv.title === 'Gemini') {
+          if (!conv.title || conv.title === 'Gemini' || conv.title === 'Claude' || conv.title === 'ChatGPT') {
             conv.title = item.title || conv.title;
           }
+          if (item.projectId && !conv.projectId) {
+            conv.projectId = item.projectId;
+          }
+          const savedBlobs = await persistCapturedBlobs(conv, res.data.capturedBlobs);
+          totalBlobs += savedBlobs;
           await library.saveConversation(conv);
+          for (const proj of res.data.projects ?? []) {
+            await library.saveProject(proj);
+          }
+          extractedThisRun.push(conv);
           setLatestExtracted(conv);
           completed += 1;
           totalMsgs += conv.messages.length;
           job.progress!.conversationsCompleted = completed;
           job.progress!.messagesExtracted = totalMsgs;
+          job.progress!.filesDownloaded = totalBlobs;
           setBulkItemStatus((prev) => ({ ...prev, [item.id]: `ok:${conv.messages.length}` }));
           appendLog(
-            `  OK (${res.method}, ${Math.round((res.openMs + res.hydrateMs + res.extractMs) / 1000)}s) "${conv.title}" -> ${conv.messages.length} msg(s) (${conv.extractionReport?.completeness ?? 'unverified'})`
+            `  OK (${res.method}, ${Math.round((res.openMs + res.hydrateMs + res.extractMs) / 1000)}s) "${conv.title}" -> ${conv.messages.length} msg(s), ${conv.artifacts?.length ?? 0} art, ${savedBlobs} file(s) (${conv.extractionReport?.completeness ?? 'unverified'})`
           );
           for (const w of (conv.extractionReport?.warnings ?? []).filter((x) => !x.startsWith('[scroll]'))) {
             appendLog(`  note: ${w}`);
@@ -629,16 +770,35 @@ function SidePanelApp() {
       };
       await library.saveJob(job);
       await refreshLibrary();
-      appendLog(`Job ${job.status}: ${completed}/${list.length} chats saved (${totalMsgs} msgs), ${failed} failed.`);
+      appendLog(
+        `Job ${job.status}: ${completed}/${list.length} chats saved (${totalMsgs} msgs, ${totalBlobs} images/files), ${failed} failed.`
+      );
 
       if (startingUrl && startingUrl.startsWith('https://') && !bulkAbortRef.current) {
         await navigateTabDirect(tabId, startingUrl).catch(() => {});
       }
 
+      if (autoSaveZip && extractedThisRun.length > 0 && !bulkAbortRef.current) {
+        try {
+          setStatusMessage('Building ZIP archive & opening Save As dialog...');
+          const built = await buildSessionArchiveZip({
+            conversations: extractedThisRun,
+            projects: library.listProjects(),
+            blobs: library.getBlobStore(),
+            redactSecretsEnabled,
+          });
+          const fname = buildExportFilename(extractedThisRun, 'zip');
+          downloadBlob(new Blob([built.zipBytes as BlobPart], { type: 'application/zip' }), fname, true);
+          appendLog(`Opened Save As dialog for ${fname} (${built.filesCount} files, SHA-256 verified).`);
+        } catch (zipErr) {
+          appendLog(`WARN auto-ZIP export failed: ${zipErr instanceof Error ? zipErr.message : String(zipErr)}`);
+        }
+      }
+
       setStatusMessage(
         bulkAbortRef.current
           ? `Stopped after extracting ${completed}/${list.length} chat(s) (${totalMsgs} messages saved).`
-          : `Finished! Extracted ${completed}/${list.length} chat(s) (${totalMsgs} total messages saved to Library).`
+          : `Finished! Extracted ${completed}/${list.length} chat(s) (${totalMsgs} msgs, ${totalBlobs} images/files).`
       );
     } catch (err) {
       if (err instanceof TabPermissionError) {
@@ -759,44 +919,41 @@ function SidePanelApp() {
           blobs: library.getBlobStore(),
           redactSecretsEnabled,
         });
-        downloadBlob(
-          new Blob([built.zipBytes as BlobPart], { type: 'application/zip' }),
-          `ai-session-archive-${Date.now()}.zip`
-        );
-        setStatusMessage(`Exported ZIP archive (${built.filesCount} files, SHA-256 verified).`);
+        const fname = buildExportFilename(targets, 'zip');
+        downloadBlob(new Blob([built.zipBytes as BlobPart], { type: 'application/zip' }), fname, true);
+        setStatusMessage(`Exported ${fname} (${built.filesCount} files, SHA-256 verified).`);
       } else if (fmt === 'md') {
-        downloadBlob(new Blob([formatConversationMarkdown(first)], { type: 'text/markdown' }), `${first.id}.md`);
-        setStatusMessage(`Exported ${first.id}.md`);
+        const fname = buildExportFilename([first], 'md');
+        downloadBlob(new Blob([formatConversationMarkdown(first)], { type: 'text/markdown' }), fname, true);
+        setStatusMessage(`Exported ${fname}`);
       } else if (fmt === 'json') {
-        downloadBlob(
-          new Blob([JSON.stringify(targets, null, 2)], { type: 'application/json' }),
-          `conversations-${Date.now()}.json`
-        );
-        setStatusMessage(`Exported JSON (${targets.length} conversation(s)).`);
+        const fname = buildExportFilename(targets, 'json');
+        downloadBlob(new Blob([JSON.stringify(targets, null, 2)], { type: 'application/json' }), fname, true);
+        setStatusMessage(`Exported ${fname} (${targets.length} conversation(s)).`);
       } else if (fmt === 'jsonl') {
-        downloadBlob(
-          new Blob([formatConversationJsonl(first)], { type: 'application/x-ndjson' }),
-          `${first.id}.jsonl`
-        );
-        setStatusMessage(`Exported ${first.id}.jsonl`);
+        const fname = buildExportFilename([first], 'jsonl');
+        downloadBlob(new Blob([formatConversationJsonl(first)], { type: 'application/x-ndjson' }), fname, true);
+        setStatusMessage(`Exported ${fname}`);
       } else if (fmt === 'html') {
-        downloadBlob(new Blob([formatConversationHtml(first)], { type: 'text/html' }), `${first.id}.html`);
-        setStatusMessage(`Exported XSS-safe ${first.id}.html`);
+        const fname = buildExportFilename([first], 'html');
+        downloadBlob(new Blob([formatConversationHtml(first)], { type: 'text/html' }), fname, true);
+        setStatusMessage(`Exported XSS-safe ${fname}`);
       } else if (fmt === 'txt') {
-        downloadBlob(new Blob([formatConversationPlainText(first)], { type: 'text/plain' }), `${first.id}.txt`);
-        setStatusMessage(`Exported ${first.id}.txt`);
+        const fname = buildExportFilename([first], 'txt');
+        downloadBlob(new Blob([formatConversationPlainText(first)], { type: 'text/plain' }), fname, true);
+        setStatusMessage(`Exported ${fname}`);
       } else if (fmt === 'csv') {
-        downloadBlob(
-          new Blob([formatConversationsCsv(targets)], { type: 'text/csv' }),
-          `sessions-${Date.now()}.csv`
-        );
-        setStatusMessage(`Exported summary CSV (${targets.length} rows).`);
+        const fname = buildExportFilename(targets, 'csv');
+        downloadBlob(new Blob([formatConversationsCsv(targets)], { type: 'text/csv' }), fname, true);
+        setStatusMessage(`Exported ${fname} (${targets.length} rows).`);
       } else if (fmt === 'docx') {
+        const fname = buildExportFilename([first], 'document.xml');
         downloadBlob(
           new Blob([formatConversationDocxXml(first)], { type: 'application/xml' }),
-          `${first.id}.document.xml`
+          fname,
+          true
         );
-        setStatusMessage(`Exported WordprocessingML XML for ${first.id}.`);
+        setStatusMessage(`Exported ${fname}`);
       }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
@@ -1118,8 +1275,22 @@ function SidePanelApp() {
                   className="inline-flex w-full items-center justify-center gap-1.5 rounded border border-emerald-700/70 bg-emerald-950/50 px-3 py-1.5 text-xs font-semibold text-emerald-200 whitespace-nowrap transition hover:bg-emerald-900/60 active:scale-[0.98] disabled:opacity-50"
                 >
                   <Stack size={15} weight="bold" />
-                  <span>Extract All Chats (Auto-Navigate Sidebar)</span>
+                  <span>Extract All Chats (View All + Projects)</span>
                 </button>
+
+                <label className="flex items-center gap-2 pt-0.5 text-[11px] text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={autoSaveZip}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setAutoSaveZip(next);
+                      chrome.storage?.local?.set({ autoSaveZip: next });
+                    }}
+                    className="accent-emerald-500"
+                  />
+                  <span>Auto-prompt Save As ZIP with proper name on finish</span>
+                </label>
               </div>
 
               {diagReport && (

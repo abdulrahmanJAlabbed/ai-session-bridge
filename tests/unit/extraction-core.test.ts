@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import { unzipSync } from 'fflate';
 import {
   inferMimeTypeFromFilename,
   parseDomElementToBlocks,
   sanitizeSafeFilename,
 } from '@/core/extraction/dom-parser';
 import { findScrollableAncestor, harvestVirtualizedConversation } from '@/core/extraction/virtual-scroller';
+import { ContentAddressableBlobStore } from '@/core/archive/blob-store';
+import { buildSessionArchiveZip } from '@/core/archive/zip-exporter';
+import { formatConversationMarkdown } from '@/core/archive/formatters';
 
 describe('DOM Parser & Filename Security', () => {
   it('sanitizes filenames safely while preserving Unicode Arabic/Turkish characters', () => {
@@ -229,5 +233,52 @@ describe('Progressive Virtualized Conversation Harvester', () => {
     } finally {
       outer.remove();
     }
+  });
+
+  it('embeds downloaded images into both blobs/ and per-conversation media/ and links them in conversation.md', async () => {
+    const blobs = new ContentAddressableBlobStore();
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
+    const saved = await blobs.addBlob(pngBytes, 'image/png', 'gemini_image_1.png');
+
+    const conv = {
+      id: 'conv_img_01',
+      platform: 'gemini' as const,
+      title: 'Photographic Scene Remix',
+      messages: [
+        {
+          id: 'm1',
+          role: 'assistant' as const,
+          blocks: [
+            { type: 'text' as const, text: 'Here is the generated image:' },
+            { type: 'image_ref' as const, mediaId: 'img_1' },
+          ],
+        },
+      ],
+      media: [
+        {
+          id: 'img_1',
+          kind: 'image' as const,
+          filename: 'gemini_image_1.png',
+          mimeType: 'image/png',
+          sizeBytes: pngBytes.byteLength,
+          sha256: saved.sha256,
+          blobPath: saved.blobPath,
+          recoveryStatus: 'original_recovered' as const,
+          rawMeta: { alt: 'Remixed sunset photo' },
+        },
+      ],
+      extractionReport: { completeness: 'complete' as const },
+    };
+
+    const md = formatConversationMarkdown(conv);
+    expect(md).toContain('![Remixed sunset photo](media/gemini_image_1.png)');
+    expect(md).toContain('## Media & Images');
+
+    const zip = await buildSessionArchiveZip({ conversations: [conv], blobs });
+    const files = unzipSync(zip.zipBytes);
+    expect(files[saved.blobPath]).toBeDefined();
+    expect(files['projects/default/conversations/conv_img_01/media/gemini_image_1.png']).toBeDefined();
+    expect(files['projects/default/conversations/conv_img_01/media/index.json']).toBeDefined();
+    expect(zip.manifest.stats?.blobs).toBe(1);
   });
 });
