@@ -498,10 +498,10 @@ function SidePanelApp() {
       const raceWithStop = <T,>(
         p: Promise<T>,
         timeoutMs: number
-      ): Promise<{ kind: 'value'; value: T } | { kind: 'stopped' } | { kind: 'timeout' }> =>
+      ): Promise<{ kind: 'value'; value: T } | { kind: 'stopped' } | { kind: 'timeout' } | { kind: 'error'; message: string }> =>
         new Promise((resolve) => {
           let done = false;
-          const finish = (r: { kind: 'value'; value: T } | { kind: 'stopped' } | { kind: 'timeout' }) => {
+          const finish = (r: { kind: 'value'; value: T } | { kind: 'stopped' } | { kind: 'timeout' } | { kind: 'error'; message: string }) => {
             if (done) return;
             done = true;
             clearInterval(poll);
@@ -514,7 +514,7 @@ function SidePanelApp() {
           const timer = setTimeout(() => finish({ kind: 'timeout' }), timeoutMs);
           p.then(
             (value) => finish({ kind: 'value', value }),
-            () => finish({ kind: 'value', value: undefined as T })
+            (e) => finish({ kind: 'error', message: e instanceof Error ? e.message : String(e) })
           );
         });
 
@@ -534,16 +534,26 @@ function SidePanelApp() {
         appendLog(`[${i + 1}/${list.length}] Navigating to ${item.url}`);
 
         try {
-          const raced = await raceWithStop(
+          const sendOnce = () =>
             chrome.runtime.sendMessage({
               type: 'NAVIGATE_AND_EXTRACT_URL',
               url: item.url,
               tabId: activeTabId,
               waitMs: 750,
               conversationId: item.id,
-            }),
-            110_000
-          );
+            });
+          let raced = await raceWithStop(sendOnce(), 110_000);
+          if (raced.kind === 'error') {
+            appendLog(`  channel error: ${raced.message} — retrying once`);
+            await new Promise((r) => setTimeout(r, 1200));
+            raced = await raceWithStop(sendOnce(), 110_000);
+          }
+          if (raced.kind === 'error') {
+            failed += 1;
+            job.progress!.failedFiles = failed;
+            appendLog(`  WARN failed "${item.title}": channel error: ${raced.message}`);
+            continue;
+          }
           if (raced.kind === 'stopped') {
             appendLog('  Stop requested — cancelling the in-progress extraction.');
             chrome.runtime.sendMessage({ type: 'CANCEL_EXTRACTION', tabId: activeTabId }).catch(() => {});
@@ -564,7 +574,7 @@ function SidePanelApp() {
           if (!navResp?.ok || !navResp.data?.conversation) {
             failed += 1;
             job.progress!.failedFiles = failed;
-            appendLog(`  WARN failed "${item.title}": ${navResp?.error || 'no conversation returned'}`);
+            appendLog(`  WARN failed "${item.title}": ${navResp?.error || (navResp ? 'no conversation in response' : 'background returned no response (service worker restarted or old build — reload extension and reopen this panel)')}`);
           } else {
             const conv = navResp.data.conversation as NormalizedConversation;
             if (!conv.title || conv.title === 'Gemini') {
