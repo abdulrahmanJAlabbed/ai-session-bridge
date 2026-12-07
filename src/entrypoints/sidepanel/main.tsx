@@ -528,7 +528,7 @@ function SidePanelApp() {
               waitMs: 750,
               conversationId: item.id,
             }),
-            150_000
+            110_000
           );
           if (raced.kind === 'stopped') {
             appendLog('  Stop requested — cancelling the in-progress extraction.');
@@ -538,11 +538,15 @@ function SidePanelApp() {
           if (raced.kind === 'timeout') {
             failed += 1;
             job.progress!.failedFiles = failed;
-            appendLog(`  WARN timed out after 150s on "${item.title}" — skipping to next chat.`);
+            appendLog(`  WARN timed out after 110s on "${item.title}" — skipping to next chat.`);
             chrome.runtime.sendMessage({ type: 'CANCEL_EXTRACTION', tabId: activeTabId }).catch(() => {});
             continue;
           }
           const navResp = raced.value as Record<string, any> | undefined;
+          if (navResp?.timings) {
+            const t = navResp.timings as { openMs: number; hydrateMs: number; extractMs: number };
+            appendLog(`  timings: open ${t.openMs}ms, hydrate ${t.hydrateMs}ms, extract ${t.extractMs}ms`);
+          }
           if (!navResp?.ok || !navResp.data?.conversation) {
             failed += 1;
             job.progress!.failedFiles = failed;
@@ -558,6 +562,9 @@ function SidePanelApp() {
             totalMsgs += conv.messages.length;
             job.progress!.conversationsCompleted = completed;
             job.progress!.messagesExtracted = totalMsgs;
+            for (const w of (conv.extractionReport?.warnings ?? []).filter((x) => !x.startsWith('[scroll]'))) {
+              appendLog(`  note: ${w}`);
+            }
             appendLog(`  OK "${conv.title}" -> ${conv.messages.length} msg(s) (${conv.extractionReport?.completeness ?? 'unverified'})`);
           }
         } catch (itemErr) {

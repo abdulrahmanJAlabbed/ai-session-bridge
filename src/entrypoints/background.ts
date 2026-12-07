@@ -215,6 +215,7 @@ export default defineBackground(() => {
             if (!(await hasHostPermissionForUrl(parsedUrl.toString()))) {
               throw new Error(`Host permission required for ${parsedUrl.origin}.`);
             }
+            const t0 = Date.now();
             const tab = msg.tabId ? await chrome.tabs.get(msg.tabId) : await getActiveTab();
             if (!tab?.id) throw new Error('No active browser tab found.');
             if (tab.url !== parsedUrl.toString()) {
@@ -238,11 +239,18 @@ export default defineBackground(() => {
                 await new Promise((r) => setTimeout(r, msg.waitMs ?? 700));
               }
             }
+            const t1 = Date.now();
             await waitForTranscriptHydration(tab.id, 9000);
+            const t2 = Date.now();
             const data = await runInTab(tab.id, async () => {
               return window.__AI_SESSION_BRIDGE_EXTRACTOR__?.extract();
             });
-            sendResponse({ ok: true, data });
+            const t3 = Date.now();
+            sendResponse({
+              ok: true,
+              data,
+              timings: { openMs: t1 - t0, hydrateMs: t2 - t1, extractMs: t3 - t2 },
+            });
             return;
           }
           case 'CANCEL_EXTRACTION': {

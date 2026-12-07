@@ -179,6 +179,32 @@ describe('Progressive Virtualized Conversation Harvester', () => {
     expect(result.debugLog.some((l) => l.includes('down-done'))).toBe(true);
   });
 
+  it('stops with partial result when the page keeps growing forever (time budget)', async () => {
+    const container = document.createElement('div');
+    let h = 2000;
+    let top = 1500;
+    Object.defineProperty(container, 'scrollHeight', { get: () => h, configurable: true });
+    Object.defineProperty(container, 'clientHeight', { get: () => 400, configurable: true });
+    Object.defineProperty(container, 'scrollTop', {
+      get: () => top,
+      set: (v: number) => {
+        top = Math.max(0, v);
+        h += 50; // every scroll "loads" more
+      },
+      configurable: true,
+    });
+    const t0 = Date.now();
+    const result = await harvestVirtualizedConversation({
+      scrollContainer: container,
+      stepDelayMs: 10,
+      maxDurationMs: 250,
+      collectVisible: () => [{ stableKey: 'x', orderHint: 0, data: 'x' }],
+    });
+    expect(Date.now() - t0).toBeLessThan(30_000);
+    expect(result.completeness).toBe('partial');
+    expect(result.warnings.some((w) => w.includes('budget'))).toBe(true);
+  }, 40_000);
+
   it('findScrollableAncestor prefers true transcript scroller over tiny overflow wrappers and crosses Shadow DOM', () => {
     const outer = document.createElement('div');
     outer.style.overflowY = 'auto';

@@ -23,6 +23,8 @@ export interface VirtualScrollOptions<T> {
   maxStaleIterations?: number;
   /** Delay between scroll step and DOM settle check in ms (default: 120; 0 in unit tests). */
   stepDelayMs?: number;
+  /** Wall-clock budget for the upward phase (default: 60s live, unlimited when stepDelayMs is 0). */
+  maxDurationMs?: number;
   /** Restore original scrollTop when finished (default: true). */
   restoreScrollPosition?: boolean;
 }
@@ -225,6 +227,9 @@ export async function harvestVirtualizedConversation<T>(
   let cancelled = false;
   let reachedTop = false;
   let confirmedBeginning = false;
+  let timedOut = false;
+  const upBudget = opts.maxDurationMs ?? (isLive ? 60_000 : 0);
+  const upDeadline = upBudget > 0 ? Date.now() + upBudget : 0;
 
   try {
     // Phase 1: Sweep progressively UP toward the oldest messages, triggering lazy history loads
@@ -235,6 +240,12 @@ export async function harvestVirtualizedConversation<T>(
         break;
       }
 
+      if (upDeadline && Date.now() > upDeadline) {
+        timedOut = true;
+        warnings.push(`Upward scroll stopped after ${Math.round(upBudget / 1000)}s budget; export may be partial.`);
+        log(`up-timeout after ${iterations} steps (total=${collectedMap.size})`);
+        break;
+      }
       const prevTop = container.scrollTop;
       const prevHeight = container.scrollHeight;
       const prevCount = collectedMap.size;
@@ -315,6 +326,7 @@ export async function harvestVirtualizedConversation<T>(
     // Phase 2 (live browser): Sweep cleanly DOWN from top -> bottom so messages below the initial
     // viewport are captured too and orderHints reflect exact top-to-bottom chronology.
     if (isLive && !cancelled && !reversed && iterations < maxIterations) {
+      const downDeadline = Date.now() + 25_000;
       const initialMaxTop = Math.max(0, container.scrollHeight - container.clientHeight);
       if (initialMaxTop > 40) {
         const downStep = Math.max(320, Math.floor((container.clientHeight || 600) * 0.85));
@@ -322,6 +334,11 @@ export async function harvestVirtualizedConversation<T>(
         let downSteps = 0;
         const maxDownSteps = Math.min(200, Math.max(30, maxIterations - iterations));
         while (downSteps < maxDownSteps) {
+          if (Date.now() > downDeadline) {
+            timedOut = true;
+            warnings.push('Downward sweep stopped after 25s budget; export may be partial.');
+            break;
+          }
           if (opts.signal?.aborted) {
             cancelled = true;
             break;
@@ -355,7 +372,7 @@ export async function harvestVirtualizedConversation<T>(
   }
 
   let completeness: CompletenessStatus;
-  if (cancelled) {
+  if (cancelled || timedOut) {
     completeness = 'partial';
   } else if (iterations >= maxIterations && !reachedTop) {
     completeness = 'partial';
