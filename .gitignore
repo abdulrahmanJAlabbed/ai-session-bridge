@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.output/
+.wxt/
+coverage/
+test-results/
+playwright-report/
+*.zip
+*.crx
+*.pem
+.env
+.env.*
+.DS_Store
+*.log
