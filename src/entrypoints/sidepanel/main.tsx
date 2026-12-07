@@ -63,6 +63,8 @@ import {
   type BrainOsPermissionPolicy,
 } from '@/core/bridge/brain-os-bridge';
 
+declare const __BUILD_ID__: string;
+
 type TabKey = 'dashboard' | 'extract' | 'interact' | 'archive' | 'jobs';
 type ExportFormat = 'zip' | 'md' | 'json' | 'jsonl' | 'html' | 'txt' | 'csv' | 'docx';
 
@@ -867,7 +869,7 @@ function SidePanelApp() {
           </div>
           <div>
             <h1 className="text-sm font-semibold tracking-tight text-slate-100">AI Session Bridge</h1>
-            <p className="text-[11px] text-slate-400">Local-first portability workbench</p>
+            <p className="truncate text-[11px] text-slate-400">Local-first portability workbench · build {typeof __BUILD_ID__ === 'string' ? __BUILD_ID__ : 'dev'}</p>
           </div>
         </div>
         <div className="flex items-center gap-1.5">

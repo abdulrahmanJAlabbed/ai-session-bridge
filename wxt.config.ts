@@ -10,9 +10,12 @@ import tailwindcss from '@tailwindcss/vite';
 export default defineConfig({
   modules: ['@wxt-dev/module-react'],
   srcDir: 'src',
-  outDir: 'dist',
+  // AISB_E2E_HOSTS=1 builds a TEST-ONLY variant (dist-e2e) with static host permissions so Playwright can
+  // exercise the real background service worker; the shipped build keeps zero static host permissions.
+  outDir: process.env.AISB_E2E_HOSTS ? 'dist-e2e' : 'dist',
   vite: () => ({
     plugins: [tailwindcss()],
+    define: { __BUILD_ID__: JSON.stringify(new Date().toISOString().slice(5, 16).replace('T', ' ')) },
     build: {
       sourcemap: false,
     },
@@ -31,6 +34,7 @@ export default defineConfig({
       'alarms',
       'offscreen',
     ],
+    ...(process.env.AISB_E2E_HOSTS ? { host_permissions: ['https://gemini.google.com/*'] } : {}),
     optional_permissions: ['tabs', 'tabCapture', 'nativeMessaging'],
     optional_host_permissions: [
       'https://chatgpt.com/*',
