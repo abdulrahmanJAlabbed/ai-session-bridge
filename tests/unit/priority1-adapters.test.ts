@@ -110,6 +110,98 @@ describe('Priority 1 Adapters (Claude, Gemini, Grok — Strict Schema Verified)'
     expect(takeout[0]?.extractionReport?.completeness).toBe('complete');
   });
 
+  it('GeminiAdapter: targets chat scroller (never left sidebar), strips UI chrome, handles repeated prompts & discovers chats', async () => {
+    const a = new GeminiAdapter();
+    const doc = makeDoc(`
+      <html><head><title>Google Gemini</title></head><body>
+        <bard-sidenav>
+          <infinite-scroller id="sidebar-scroller" style="overflow-y: auto;">
+            <a href="/app/chat_alpha_001"><span class="conversation-title">Alpha Architecture</span></a>
+            <div data-test-id="conversation" jslog="123;c_chat_beta_002;456"><span class="conversation-title">Beta Debugging</span></div>
+          </infinite-scroller>
+        </bard-sidenav>
+        <chat-window>
+          <infinite-scroller id="chat-history" class="chat-history" style="overflow-y: auto;">
+            <div class="conversation-container">
+              <user-query><div class="query-text">Explain HNSW graphs</div><button>Edit</button></user-query>
+              <model-response><message-content><p>HNSW builds layered proximity graphs.</p></message-content><button>Copy</button><button>Good response</button></model-response>
+            </div>
+            <div class="conversation-container">
+              <user-query><div class="query-text">continue</div><button>Edit</button></user-query>
+              <model-response><message-content><p>Layer 0 holds all vectors with dense edges.</p></message-content><button>Copy</button></model-response>
+            </div>
+            <div class="conversation-container">
+              <user-query><div class="query-text">continue</div><button>Edit</button></user-query>
+              <model-response><message-content><p>Search starts at top entry layer and descends greedily.</p></message-content><button>Copy</button></model-response>
+            </div>
+          </infinite-scroller>
+          <rich-textarea><div class="ql-editor" contenteditable="true"></div></rich-textarea>
+        </chat-window>
+      </body></html>
+    `);
+
+    const sidebar = doc.querySelector('#sidebar-scroller') as HTMLElement;
+    let sidebarTop = 300;
+    Object.defineProperty(sidebar, 'scrollHeight', { get: () => 2000, configurable: true });
+    Object.defineProperty(sidebar, 'clientHeight', { get: () => 500, configurable: true });
+    Object.defineProperty(sidebar, 'scrollTop', {
+      get: () => sidebarTop,
+      set: (v: number) => {
+        sidebarTop = v;
+      },
+      configurable: true,
+    });
+
+    const chatScroller = doc.querySelector('#chat-history') as HTMLElement;
+    let chatTop = 1000;
+    let chatScrollTouches = 0;
+    Object.defineProperty(chatScroller, 'scrollHeight', { get: () => 1800, configurable: true });
+    Object.defineProperty(chatScroller, 'clientHeight', { get: () => 600, configurable: true });
+    Object.defineProperty(chatScroller, 'scrollTop', {
+      get: () => chatTop,
+      set: (v: number) => {
+        chatScrollTouches += 1;
+        chatTop = Math.max(0, Math.min(1200, v));
+      },
+      configurable: true,
+    });
+
+    const conv = await a.extractConversation({
+      doc,
+      url: 'https://gemini.google.com/app/a9c603a510094fc1',
+      stepDelayMs: 0,
+    });
+    expect(() => validateConversation(conv)).not.toThrow();
+    // Sidebar must NEVER be scrolled; chat scroller MUST be scrolled and restored
+    expect(sidebarTop).toBe(300);
+    expect(chatScrollTouches).toBeGreaterThan(0);
+    expect(chatTop).toBe(1000);
+    // Title must resolve beyond generic "Google Gemini"
+    expect(conv.title).not.toBe('Google Gemini');
+    // All 6 messages including BOTH identical "continue" user prompts must be preserved
+    expect(conv.messages.length).toBe(6);
+    // UI button chrome ("Copy", "Good response", "Edit") must NOT leak into extracted blocks
+    const serialized = JSON.stringify(conv.messages);
+    expect(serialized).toContain('Explain HNSW graphs');
+    expect(serialized).toContain('Layer 0 holds all vectors');
+    expect(serialized).not.toContain('Good response');
+    expect(serialized).not.toContain('"Copy"');
+    // Scroll debug log must be attached for troubleshooting
+    expect(conv.extractionReport?.warnings?.some((w) => w.startsWith('[scroll]'))).toBe(true);
+
+    // Discovery finds sidebar anchor, jslog item, AND current open URL
+    const discovered = a.discoverConversations(doc, 'https://gemini.google.com/app/a9c603a510094fc1');
+    const ids = discovered.map((d) => d.id);
+    expect(ids).toContain('chat_alpha_001');
+    expect(ids).toContain('chat_beta_002');
+    expect(ids).toContain('a9c603a510094fc1');
+
+    // Diagnostics reports live turnCount and sidebarCount
+    const diag = a.runDiagnostics(doc, 'https://gemini.google.com/app/a9c603a510094fc1');
+    expect(diag.ok).toBe(true);
+    expect(diag.message).toContain('6 message turns');
+  });
+
   it('GrokAdapter: detects grok.com and x.com/i/grok, captures image/video media & flags broken DOM', async () => {
     const a = new GrokAdapter();
     expect(a.detectPlatform('https://grok.com/chat/1')).toBe(true);

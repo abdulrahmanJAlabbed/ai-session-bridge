@@ -1,35 +1,145 @@
-import { detectPlatformFromUrl } from '@/core/capabilities/registry';
+import { PLATFORM_REGISTRY, detectPlatformFromUrl } from '@/core/capabilities/registry';
 
 export type BackgroundMessage =
   | { type: 'GET_ACTIVE_TAB_INFO' }
   | { type: 'EXTRACT_ACTIVE_TAB' }
   | { type: 'DISCOVER_ACTIVE_TAB' }
   | { type: 'DIAGNOSE_ACTIVE_TAB' }
+  | { type: 'NAVIGATE_AND_EXTRACT_URL'; url: string; tabId?: number; waitMs?: number }
+  | { type: 'NAVIGATE_TAB'; url: string; tabId?: number }
   | { type: 'INTERACT_ACTIVE_TAB'; payload: Record<string, unknown> }
   | { type: 'START_TAB_AUDIO_CAPTURE'; tabId: number }
   | { type: 'STOP_TAB_AUDIO_CAPTURE' };
+
+function originPatternFromUrl(url: string): string | null {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    return `${u.origin}/*`;
+  } catch {
+    return null;
+  }
+}
+
+function isRestrictedBrowserUrl(url: string): boolean {
+  return /^(chrome|chrome-extension|edge|about|devtools|view-source):/i.test(url);
+}
 
 async function getActiveTab(): Promise<chrome.tabs.Tab | null> {
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   return tabs[0] ?? null;
 }
 
+async function hasHostPermissionForUrl(url: string): Promise<boolean> {
+  const pattern = originPatternFromUrl(url);
+  if (!pattern || !chrome.permissions?.contains) return false;
+  try {
+    return await chrome.permissions.contains({ origins: [pattern] });
+  } catch {
+    return false;
+  }
+}
+
+async function buildActiveTabSnapshot() {
+  const tab = await getActiveTab();
+  const url = tab?.url ?? '';
+  const platform = detectPlatformFromUrl(url);
+  const originPattern = originPatternFromUrl(url);
+  const hostGranted = url ? await hasHostPermissionForUrl(url) : false;
+  return {
+    ok: true,
+    tabId: tab?.id,
+    url,
+    title: tab?.title ?? '',
+    platform,
+    originPattern,
+    hostGranted,
+  };
+}
+
+function broadcastActiveTabSnapshot(): void {
+  buildActiveTabSnapshot()
+    .then((snap) => {
+      chrome.runtime.sendMessage({ type: 'ACTIVE_TAB_UPDATED', ...snap }).catch(() => {
+        // Side panel may not be open — ignore cleanly
+      });
+    })
+    .catch(() => {});
+}
+
 async function ensureExtractorInjected(tabId: number): Promise<void> {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const url = tab?.url ?? '';
+  if (url && isRestrictedBrowserUrl(url)) {
+    throw new Error('Open an AI platform tab (e.g. Gemini, ChatGPT, Claude) before extracting.');
+  }
   await chrome.scripting.executeScript({
     target: { tabId },
     files: ['extractor.js'],
   });
 }
 
-async function runInActiveTab<T>(fn: () => T | Promise<T>): Promise<T> {
-  const tab = await getActiveTab();
-  if (!tab?.id) throw new Error('No active browser tab found.');
-  await ensureExtractorInjected(tab.id);
+async function runInTab<T>(tabId: number, fn: () => T | Promise<T>): Promise<T> {
+  await ensureExtractorInjected(tabId);
   const results = await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
+    target: { tabId },
     func: fn,
   });
   return results[0]?.result as T;
+}
+
+async function runInActiveTab<T>(fn: () => T | Promise<T>): Promise<T> {
+  const tab = await getActiveTab();
+  if (!tab?.id) throw new Error('No active browser tab found.');
+  return runInTab(tab.id, fn);
+}
+
+async function waitForTabNavigationComplete(tabId: number, timeoutMs = 15000): Promise<void> {
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onUpdated = (id: number, info: { status?: string }) => {
+      if (id === tabId && info.status === 'complete') {
+        finish();
+      }
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+  });
+}
+
+async function waitForTranscriptHydration(tabId: number, maxWaitMs = 9000): Promise<void> {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    try {
+      const ready = await runInTab(tabId, () => {
+        const diag = window.__AI_SESSION_BRIDGE_EXTRACTOR__?.diagnose() as
+          | { ok?: boolean; details?: { turnCount?: number } }
+          | undefined;
+        if (diag?.ok) return true;
+        if (typeof diag?.details?.turnCount === 'number' && diag.details.turnCount > 0) return true;
+        // Generic hydration check for SPA transcript nodes
+        return Boolean(
+          document.querySelector(
+            'user-query, model-response, [data-message-author-role], [data-testid*="conversation-turn"], [data-testid*="message"], article'
+          )
+        );
+      });
+      if (ready) {
+        await new Promise((r) => setTimeout(r, 450));
+        return;
+      }
+    } catch {
+      // Page still transitioning — retry shortly
+    }
+    await new Promise((r) => setTimeout(r, 450));
+  }
 }
 
 async function ensureOffscreenDocument(reason: chrome.offscreen.Reason, justification: string): Promise<void> {
@@ -51,20 +161,23 @@ export default defineBackground(() => {
     });
   }
 
+  // Keep open Side Panel synced in real time when switching tabs, navigating chats, or granting permissions!
+  chrome.tabs.onActivated?.addListener(() => broadcastActiveTabSnapshot());
+  chrome.tabs.onUpdated?.addListener((_tabId, changeInfo, tab) => {
+    if (tab.active && (changeInfo.status === 'complete' || changeInfo.url || changeInfo.title)) {
+      broadcastActiveTabSnapshot();
+    }
+  });
+  chrome.permissions?.onAdded?.addListener(() => broadcastActiveTabSnapshot());
+  chrome.permissions?.onRemoved?.addListener(() => broadcastActiveTabSnapshot());
+
   chrome.runtime.onMessage.addListener((msg: BackgroundMessage, _sender, sendResponse) => {
     (async () => {
       try {
         switch (msg.type) {
           case 'GET_ACTIVE_TAB_INFO': {
-            const tab = await getActiveTab();
-            const url = tab?.url ?? '';
-            sendResponse({
-              ok: true,
-              tabId: tab?.id,
-              url,
-              title: tab?.title ?? '',
-              platform: detectPlatformFromUrl(url),
-            });
+            const snap = await buildActiveTabSnapshot();
+            sendResponse(snap);
             return;
           }
           case 'EXTRACT_ACTIVE_TAB': {
@@ -82,6 +195,46 @@ export default defineBackground(() => {
           case 'DIAGNOSE_ACTIVE_TAB': {
             const data = await runInActiveTab(() => window.__AI_SESSION_BRIDGE_EXTRACTOR__?.diagnose());
             sendResponse({ ok: true, data });
+            return;
+          }
+          case 'NAVIGATE_AND_EXTRACT_URL': {
+            let parsedUrl: URL;
+            try {
+              parsedUrl = new URL(msg.url);
+            } catch {
+              throw new Error(`Invalid target URL: ${msg.url}`);
+            }
+            if (parsedUrl.protocol !== 'https:') {
+              throw new Error('Bulk navigation only allows HTTPS AI platform URLs.');
+            }
+            const targetPlatform = detectPlatformFromUrl(parsedUrl.toString());
+            if (targetPlatform === 'generic' && !(await hasHostPermissionForUrl(parsedUrl.toString()))) {
+              throw new Error(`Host permission required for ${parsedUrl.origin}.`);
+            }
+            const tab = msg.tabId ? await chrome.tabs.get(msg.tabId) : await getActiveTab();
+            if (!tab?.id) throw new Error('No active browser tab found.');
+            if (tab.url !== parsedUrl.toString()) {
+              const navDone = waitForTabNavigationComplete(tab.id, 15000);
+              await chrome.tabs.update(tab.id, { url: parsedUrl.toString() });
+              await navDone;
+              await new Promise((r) => setTimeout(r, msg.waitMs ?? 700));
+            }
+            await waitForTranscriptHydration(tab.id, 9000);
+            const data = await runInTab(tab.id, async () => {
+              return window.__AI_SESSION_BRIDGE_EXTRACTOR__?.extract();
+            });
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'NAVIGATE_TAB': {
+            const parsedUrl = new URL(msg.url);
+            if (parsedUrl.protocol !== 'https:') {
+              throw new Error('Only HTTPS URLs are permitted.');
+            }
+            const tab = msg.tabId ? await chrome.tabs.get(msg.tabId) : await getActiveTab();
+            if (!tab?.id) throw new Error('No active browser tab found.');
+            await chrome.tabs.update(tab.id, { url: parsedUrl.toString() });
+            sendResponse({ ok: true });
             return;
           }
           case 'INTERACT_ACTIVE_TAB': {
@@ -128,7 +281,20 @@ export default defineBackground(() => {
           }
         }
       } catch (err) {
-        sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        const raw = err instanceof Error ? err.message : String(err);
+        // Translate Chrome's raw host-permission error into an actionable guidance marker
+        if (/Cannot access contents of the page|Must request permission/i.test(raw)) {
+          const snap = await buildActiveTabSnapshot().catch(() => null);
+          const pname = snap ? PLATFORM_REGISTRY[snap.platform].name : 'this AI site';
+          sendResponse({
+            ok: false,
+            needsPermission: true,
+            originPattern: snap?.originPattern ?? null,
+            error: `Host permission needed for ${pname}. Click "Grant Access" below to allow reading conversations on this site.`,
+          });
+          return;
+        }
+        sendResponse({ ok: false, error: raw });
       }
     })();
     return true;

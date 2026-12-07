@@ -19,6 +19,15 @@ import type {
 } from '@/core/schema';
 import { validateConversation } from '@/core/schema';
 
+function fnv1aHash(input: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
+}
+
 export class GeminiAdapter implements PlatformAdapter {
   readonly id: PlatformId = 'gemini';
   readonly name = 'Google Gemini';
@@ -48,24 +57,75 @@ export class GeminiAdapter implements PlatformAdapter {
   discoverConversations(doc: Document, url: string): DiscoveredConversationSummary[] {
     const out: DiscoveredConversationSummary[] = [];
     const seen = new Set<string>();
-    for (const a of Array.from(doc.querySelectorAll('a[href*="/app/"]'))) {
-      const href = a.getAttribute('href') || '';
-      const m = href.match(/\/app\/([A-Za-z0-9_-]+)/);
-      if (!m?.[1] || seen.has(m[1])) continue;
-      seen.add(m[1]);
+    const addEntry = (id: string, title: string, href: string) => {
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      let fullUrl = href;
+      try {
+        fullUrl = href.startsWith('http') ? href : new URL(href, url).toString();
+      } catch {
+        /* keep raw */
+      }
       out.push({
-        id: m[1],
+        id,
         platform: 'gemini',
-        title: (a.textContent || '').trim() || m[1],
-        url: href.startsWith('http') ? href : new URL(href, url).toString(),
+        title: title.trim() || id,
+        url: fullUrl,
       });
+    };
+
+    // 1) Sidebar conversation anchor links (standard Gemini & /u/N/app/<id> accounts)
+    const linkSelectors = [
+      'a[href*="/app/"]',
+      'conversations-list a[href]',
+      '[data-test-id="conversation"] a[href]',
+      'a[data-test-id="conversation"]',
+    ].join(', ');
+    for (const a of Array.from(doc.querySelectorAll(linkSelectors))) {
+      const href = a.getAttribute('href') || '';
+      const m = href.match(/\/app\/([A-Za-z0-9_-]{4,})/);
+      if (!m?.[1]) continue;
+      const titleEl = a.querySelector('.conversation-title, [data-test-id="conversation-title"]');
+      const label = (titleEl?.textContent || a.getAttribute('aria-label') || a.textContent || '').trim();
+      addEntry(m[1], label, href);
     }
+
+    // 2) Button/div sidebar items carrying jslog / data-conversation-id without href
+    for (const item of Array.from(
+      doc.querySelectorAll('[data-test-id="conversation"], [data-conversation-id]')
+    )) {
+      const cid =
+        item.getAttribute('data-conversation-id') ||
+        (item.getAttribute('jslog') || '').match(/c_([A-Za-z0-9_-]{8,})/)?.[1] ||
+        '';
+      if (!cid) continue;
+      const titleEl = item.querySelector('.conversation-title, [data-test-id="conversation-title"]');
+      const label = (titleEl?.textContent || item.textContent || '').trim();
+      const baseOrigin = (() => {
+        try {
+          const u = new URL(url);
+          const acctPrefix = u.pathname.match(/^(\/u\/\d+)/)?.[1] ?? '';
+          return `${u.origin}${acctPrefix}/app/${cid}`;
+        } catch {
+          return `https://gemini.google.com/app/${cid}`;
+        }
+      })();
+      addEntry(cid, label, baseOrigin);
+    }
+
+    // 3) Always include the currently open conversation even if the left sidebar is collapsed
+    const curMatch = url.match(/\/app\/([A-Za-z0-9_-]{4,})/);
+    if (curMatch?.[1]) {
+      const meta = this.inspectMetadata(doc, url);
+      addEntry(curMatch[1], meta.title || curMatch[1], url);
+    }
+
     return out;
   }
 
   discoverProjects(doc: Document, _url: string): NormalizedProject[] {
     const out: NormalizedProject[] = [];
-    for (const g of Array.from(doc.querySelectorAll('gem-tile, [data-testid*="gem"]'))) {
+    for (const g of Array.from(doc.querySelectorAll('gem-tile, [data-testid*="gem"], a[href*="/gem/"]'))) {
       out.push({
         id: g.getAttribute('data-id') || `gem_${out.length + 1}`,
         platform: 'gemini',
@@ -78,11 +138,29 @@ export class GeminiAdapter implements PlatformAdapter {
 
   inspectMetadata(doc: Document, url: string): ConversationMetadata {
     const m = url.match(/\/app\/([A-Za-z0-9_-]+)/);
+    const activeSidebarTitle = doc
+      .querySelector(
+        '.conversation-title.active, a[aria-current="page"], [data-test-id="conversation-title"], .selected .conversation-title, h1'
+      )
+      ?.textContent?.trim();
+    const docTitle = doc.querySelector('title')?.textContent?.trim() || '';
+    const firstQuery = doc
+      .querySelector('user-query .query-text, user-query .query-text-line, user-query')
+      ?.textContent?.trim();
+    const cleanedDocTitle =
+      docTitle && !/^google\s*gemini$/i.test(docTitle) && !/^gemini$/i.test(docTitle)
+        ? docTitle.replace(/\s*[-–—|]\s*Google Gemini$/i, '').trim()
+        : '';
+    const title =
+      activeSidebarTitle ||
+      cleanedDocTitle ||
+      (firstQuery ? firstQuery.slice(0, 72) : '') ||
+      'Gemini';
     return {
       id: m?.[1] || 'current',
       platform: 'gemini',
       surface: this.detectSurface(url, doc),
-      title: doc.querySelector('title')?.textContent?.trim() || 'Gemini',
+      title,
       url,
     };
   }
@@ -91,28 +169,105 @@ export class GeminiAdapter implements PlatformAdapter {
     const { doc, url } = ctx;
     const meta = this.inspectMetadata(doc, url);
     const conversationId = meta.id;
-    const first = doc.querySelector('user-query, model-response');
-    const scrollContainer =
-      (doc.querySelector('infinite-scroller, main') as HTMLElement) || findScrollableAncestor(first);
+
+    const queryTurnNodes = (): Element[] => {
+      const primary = Array.from(doc.querySelectorAll('user-query, model-response'));
+      if (primary.length > 0) return primary;
+      const fallback = Array.from(
+        doc.querySelectorAll(
+          '[data-turn-role], [data-message-author-role], .user-query-container, .model-response-container'
+        )
+      );
+      return fallback;
+    };
+
+    const first = queryTurnNodes()[0] ?? null;
+    // CRITICAL: Resolve the scrollable ancestor of an actual message turn FIRST so we never
+    // accidentally scroll Gemini's left sidebar `infinite-scroller`!
+    const scrollContainer = (() => {
+      const fromTurn = findScrollableAncestor(first);
+      if (fromTurn && fromTurn !== doc.documentElement && fromTurn !== doc.body) {
+        return fromTurn;
+      }
+      const chatScroller = doc.querySelector(
+        'infinite-scroller.chat-history, #chat-history infinite-scroller, #chat-history, chat-window infinite-scroller, chat-window-content, main'
+      ) as HTMLElement | null;
+      return chatScroller || fromTurn;
+    })();
 
     const collectVisible = () => {
-      const nodes = Array.from(doc.querySelectorAll('user-query, model-response'));
+      const nodes = queryTurnNodes();
+      const seenPassKeys = new Map<string, number>();
+      let prevSnippet = '';
       return nodes.map((el, idx) => {
-        const messageId = el.getAttribute('data-message-id') || `gemini_msg_${idx}`;
+        const tag = el.tagName.toLowerCase();
+        const roleAttr = (
+          el.getAttribute('data-turn-role') ||
+          el.getAttribute('data-message-author-role') ||
+          ''
+        ).toLowerCase();
         const role: 'user' | 'assistant' =
-          el.tagName.toLowerCase() === 'user-query' ? 'user' : 'assistant';
+          tag === 'user-query' ||
+          roleAttr === 'user' ||
+          roleAttr === 'human' ||
+          el.classList.contains('user-query-container')
+            ? 'user'
+            : 'assistant';
+
+        // Prefer clean inner body container to avoid scraping Gemini's UI buttons (Copy/Share/Like)
+        const contentRoot =
+          el.querySelector(
+            'message-content, .markdown, .markdown-main-panel, .query-text, .query-text-line, .response-content'
+          ) || el;
+
+        const rawText = (contentRoot.textContent || '').trim();
+        const containerId =
+          el.getAttribute('data-message-id') ||
+          el.id ||
+          el.closest('.conversation-container')?.id ||
+          '';
+        const baseKey =
+          containerId && containerId !== 'chat-history'
+            ? `${containerId}_${role}`
+            : `gemini_${role}_${fnv1aHash(`${prevSnippet}|${rawText.slice(0, 180) || String(idx)}`)}`;
+        const passOcc = seenPassKeys.get(baseKey) ?? 0;
+        seenPassKeys.set(baseKey, passOcc + 1);
+        const stableKey = passOcc === 0 ? baseKey : `${baseKey}_dup${passOcc}`;
+        prevSnippet = rawText.slice(0, 48);
+
+        const messageId =
+          containerId && containerId !== 'chat-history'
+            ? `${containerId}_${role}`
+            : stableKey;
+
         const explicitOrder = Number(el.getAttribute('data-turn-index'));
+        // Use exact vertical document position relative to scroll container when live layout rects exist
+        let rectTop: number | null = null;
+        if (
+          scrollContainer &&
+          typeof el.getBoundingClientRect === 'function' &&
+          typeof scrollContainer.getBoundingClientRect === 'function'
+        ) {
+          const elRect = el.getBoundingClientRect();
+          const containerRect = scrollContainer.getBoundingClientRect();
+          if (elRect.height > 0 || elRect.top !== 0 || containerRect.height > 0) {
+            rectTop = Math.round(elRect.top - containerRect.top + scrollContainer.scrollTop);
+          }
+        }
         const orderHint =
           Number.isFinite(explicitOrder) && el.hasAttribute('data-turn-index')
             ? explicitOrder
-            : (scrollContainer ? Math.max(0, Math.floor(scrollContainer.scrollTop)) : 0) * 1000 + idx;
-        const parsed = parseDomElementToBlocks(el, {
+            : rectTop !== null && Number.isFinite(rectTop)
+              ? rectTop * 100 + idx
+              : (scrollContainer ? Math.max(0, Math.floor(scrollContainer.scrollTop)) : 0) * 1000 + idx;
+
+        const parsed = parseDomElementToBlocks(contentRoot, {
           platform: 'gemini',
           conversationId,
           messageId,
         });
         return {
-          stableKey: messageId,
+          stableKey,
           orderHint,
           data: { messageId, role, parsed },
         };
@@ -125,7 +280,7 @@ export class GeminiAdapter implements PlatformAdapter {
       stepDelayMs: ctx.stepDelayMs ?? 0,
       signal: ctx.signal,
       onProgress: ctx.onProgress,
-      isAtBeginning: () => !scrollContainer || scrollContainer.scrollTop <= 1,
+      isAtBeginning: () => !scrollContainer || scrollContainer.scrollTop <= 2,
     });
 
     const attachments: NormalizedAttachment[] = [...this.collectAttachments(doc, conversationId)];
@@ -162,7 +317,7 @@ export class GeminiAdapter implements PlatformAdapter {
       mediaIds: media.map((m) => m.id),
       extractionReport: {
         completeness: result.completeness,
-        warnings: result.warnings,
+        warnings: [...result.warnings, ...result.debugLog.map((l) => `[scroll] ${l}`)],
         totals: { messages: messages.length, artifacts: artifacts.length },
       },
     });
@@ -223,11 +378,27 @@ export class GeminiAdapter implements PlatformAdapter {
 
   runDiagnostics(doc: Document, _url: string): AdapterDiagnosticReport {
     const issues: string[] = [];
-    if (!doc.querySelector('infinite-scroller, main')) issues.push('missing transcript container');
-    if (!doc.querySelector('user-query, model-response')) issues.push('unrecognized message structure');
+    const hasContainer = Boolean(
+      doc.querySelector('infinite-scroller.chat-history, #chat-history, chat-window, infinite-scroller, main')
+    );
+    const turnCount = doc.querySelectorAll(
+      'user-query, model-response, [data-turn-role], [data-message-author-role]'
+    ).length;
+    const sidebarCount = doc.querySelectorAll(
+      'a[href*="/app/"], [data-test-id="conversation"], [data-conversation-id]'
+    ).length;
+    if (!hasContainer) issues.push('missing transcript container');
+    if (turnCount === 0) issues.push('unrecognized message structure (open a chat with messages)');
     if (!doc.querySelector('rich-textarea, .ql-editor, [contenteditable="true"]')) issues.push('missing composer');
     const ok = issues.length === 0;
-    return { platform: 'gemini', ok, message: ok ? 'OK' : issues.join('; '), details: { issues } };
+    return {
+      platform: 'gemini',
+      ok,
+      message: ok
+        ? `OK (${turnCount} message turns, ${sidebarCount} sidebar chats detected)`
+        : issues.join('; '),
+      details: { issues, turnCount, sidebarCount },
+    };
   }
 }
 

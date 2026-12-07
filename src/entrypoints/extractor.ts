@@ -23,7 +23,7 @@ export default defineUnlistedScript(() => {
       const conversation = await adapter.extractConversation({
         doc: document,
         url: location.href,
-        stepDelayMs: 90,
+        stepDelayMs: 140,
       });
       const projects = adapter.discoverProjects(document, location.href);
       return {

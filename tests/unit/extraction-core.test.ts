@@ -4,7 +4,7 @@ import {
   parseDomElementToBlocks,
   sanitizeSafeFilename,
 } from '@/core/extraction/dom-parser';
-import { harvestVirtualizedConversation } from '@/core/extraction/virtual-scroller';
+import { findScrollableAncestor, harvestVirtualizedConversation } from '@/core/extraction/virtual-scroller';
 
 describe('DOM Parser & Filename Security', () => {
   it('sanitizes filenames safely while preserving Unicode Arabic/Turkish characters', () => {
@@ -116,5 +116,92 @@ describe('Progressive Virtualized Conversation Harvester', () => {
 
     expect(result.cancelled).toBe(true);
     expect(result.completeness).toBe('partial');
+  });
+
+  it('waits for async lazy-load prepends at top (Gemini infinite-scroller pattern) and sweeps downward in live mode', async () => {
+    const allMsgs = Array.from({ length: 18 }, (_, i) => ({
+      id: `lazy_${i}`,
+      text: `Turn #${i}`,
+    }));
+    // Start with only the newest 6 turns mounted (indices 12..17)
+    let loadedStart = 12;
+    const itemHeight = 200;
+    let curTop = (18 - loadedStart) * itemHeight - 400; // bottom = 800
+    let pendingLoad = false;
+
+    const container = document.createElement('div');
+    Object.defineProperty(container, 'scrollHeight', {
+      get: () => (18 - loadedStart) * itemHeight,
+      configurable: true,
+    });
+    Object.defineProperty(container, 'clientHeight', { get: () => 400, configurable: true });
+    Object.defineProperty(container, 'scrollTop', {
+      get: () => curTop,
+      set: (v: number) => {
+        const maxTop = Math.max(0, (18 - loadedStart) * itemHeight - 400);
+        curTop = Math.max(0, Math.min(maxTop, v));
+        // Simulate Gemini's async history RPC firing ~40ms after hitting top
+        if (curTop <= 2 && loadedStart > 0 && !pendingLoad) {
+          pendingLoad = true;
+          setTimeout(() => {
+            const added = Math.min(6, loadedStart);
+            loadedStart -= added;
+            curTop += added * itemHeight; // Browser keeps anchor offset when older turns prepend
+            pendingLoad = false;
+          }, 40);
+        }
+      },
+      configurable: true,
+    });
+
+    const result = await harvestVirtualizedConversation({
+      scrollContainer: container,
+      stepDelayMs: 20, // Live mode (> 0) triggers top settle wait + downward sweep
+      maxStaleIterations: 2,
+      collectVisible: () => {
+        const loadedCount = 18 - loadedStart;
+        const firstVis = Math.max(0, Math.floor(curTop / itemHeight));
+        const lastVis = Math.min(loadedCount, firstVis + 3);
+        return allMsgs.slice(loadedStart + firstVis, loadedStart + lastVis).map((m, offset) => ({
+          stableKey: m.id,
+          orderHint: loadedStart + firstVis + offset,
+          data: m,
+        }));
+      },
+    });
+
+    expect(result.completeness).toBe('complete');
+    expect(result.items.length).toBe(18);
+    expect(result.items[0]?.id).toBe('lazy_0');
+    expect(result.items[17]?.id).toBe('lazy_17');
+    expect(result.debugLog.length).toBeGreaterThan(2);
+    expect(result.debugLog.some((l) => l.includes('up-done'))).toBe(true);
+    expect(result.debugLog.some((l) => l.includes('down-done'))).toBe(true);
+  });
+
+  it('findScrollableAncestor prefers true transcript scroller over tiny overflow wrappers and crosses Shadow DOM', () => {
+    const outer = document.createElement('div');
+    outer.style.overflowY = 'auto';
+    Object.defineProperty(outer, 'scrollHeight', { get: () => 5000, configurable: true });
+    Object.defineProperty(outer, 'clientHeight', { get: () => 600, configurable: true });
+
+    const tinyWrapper = document.createElement('div');
+    tinyWrapper.style.overflowY = 'auto';
+    Object.defineProperty(tinyWrapper, 'scrollHeight', { get: () => 210, configurable: true });
+    Object.defineProperty(tinyWrapper, 'clientHeight', { get: () => 200, configurable: true });
+
+    const host = document.createElement('div');
+    const shadow = host.attachShadow({ mode: 'open' });
+    const leaf = document.createElement('div');
+    shadow.appendChild(leaf);
+
+    tinyWrapper.appendChild(host);
+    outer.appendChild(tinyWrapper);
+    document.body.appendChild(outer);
+    try {
+      expect(findScrollableAncestor(leaf)).toBe(outer);
+    } finally {
+      outer.remove();
+    }
   });
 });

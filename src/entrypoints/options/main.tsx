@@ -11,6 +11,17 @@ import {
 } from '@/core/bridge/brain-os-bridge';
 import { LocalKnowledgeLibrary } from '@/core/storage/library';
 
+function isOriginPatternGranted(pattern: string, granted: Set<string>): boolean {
+  if (granted.has(pattern)) return true;
+  try {
+    const clean = pattern.replace(/\*$/, '');
+    const u = new URL(clean);
+    return granted.has(`${u.origin}/*`);
+  } catch {
+    return false;
+  }
+}
+
 function OptionsApp() {
   const [policy, setPolicy] = useState<BrainOsPermissionPolicy>(DEFAULT_BRAIN_OS_POLICY);
   const [savedNotice, setSavedNotice] = useState<string>('');
@@ -18,6 +29,12 @@ function OptionsApp() {
   const [grantedOrigins, setGrantedOrigins] = useState<Set<string>>(new Set());
 
   const platforms = listPlatformsByPriority();
+  const allPlatformOrigins = Array.from(
+    new Set(platforms.flatMap((p) => p.optionalHostPermissions))
+  );
+  const grantedPlatformCount = platforms.filter((p) =>
+    p.optionalHostPermissions.every((o) => isOriginPatternGranted(o, grantedOrigins))
+  ).length;
 
   useEffect(() => {
     if (typeof chrome !== 'undefined' && chrome.storage?.local) {
@@ -27,21 +44,72 @@ function OptionsApp() {
         }
       });
     }
-    if (typeof chrome !== 'undefined' && chrome.permissions?.getAll) {
-      chrome.permissions.getAll((perms) => {
-        setGrantedOrigins(new Set(perms.origins ?? []));
-      });
-    }
+    const syncPerms = () => {
+      if (typeof chrome !== 'undefined' && chrome.permissions?.getAll) {
+        chrome.permissions.getAll((perms) => {
+          setGrantedOrigins(new Set(perms.origins ?? []));
+        });
+      }
+    };
+    syncPerms();
+    chrome.permissions?.onAdded?.addListener(syncPerms);
+    chrome.permissions?.onRemoved?.addListener(syncPerms);
+    return () => {
+      chrome.permissions?.onAdded?.removeListener(syncPerms);
+      chrome.permissions?.onRemoved?.removeListener(syncPerms);
+    };
   }, []);
 
   const toggleHostPermission = async (origins: string[], currentlyGranted: boolean) => {
     if (typeof chrome === 'undefined' || !chrome.permissions) return;
-    if (currentlyGranted) {
-      await chrome.permissions.remove({ origins });
-    } else {
-      await chrome.permissions.request({ origins });
+    setErrorNotice('');
+    try {
+      if (currentlyGranted) {
+        await chrome.permissions.remove({ origins });
+        setSavedNotice(`Revoked access for ${origins.join(', ')}.`);
+      } else {
+        const ok = await chrome.permissions.request({ origins });
+        setSavedNotice(
+          ok
+            ? `Granted access for ${origins.join(', ')}.`
+            : 'Permission request was dismissed.'
+        );
+      }
+      chrome.permissions.getAll((perms) => setGrantedOrigins(new Set(perms.origins ?? [])));
+    } catch (err) {
+      setErrorNotice(err instanceof Error ? err.message : String(err));
     }
-    chrome.permissions.getAll((perms) => setGrantedOrigins(new Set(perms.origins ?? [])));
+  };
+
+  const handleAllowAllPlatforms = async () => {
+    if (typeof chrome === 'undefined' || !chrome.permissions) return;
+    setErrorNotice('');
+    try {
+      const ok = await chrome.permissions.request({
+        origins: allPlatformOrigins,
+        permissions: ['tabs'],
+      });
+      chrome.permissions.getAll((perms) => setGrantedOrigins(new Set(perms.origins ?? [])));
+      setSavedNotice(
+        ok
+          ? `Granted access to all ${platforms.length} supported AI platforms and automatic tab detection.`
+          : 'Permission prompt was dismissed — no new sites were granted.'
+      );
+    } catch (err) {
+      setErrorNotice(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRevokeAllPlatforms = async () => {
+    if (typeof chrome === 'undefined' || !chrome.permissions) return;
+    setErrorNotice('');
+    try {
+      await chrome.permissions.remove({ origins: allPlatformOrigins });
+      chrome.permissions.getAll((perms) => setGrantedOrigins(new Set(perms.origins ?? [])));
+      setSavedNotice('Revoked all optional AI platform host permissions.');
+    } catch (err) {
+      setErrorNotice(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const toggleBridgePlatform = (id: PlatformId) => {
@@ -108,13 +176,37 @@ function OptionsApp() {
 
       {/* Per-Platform Optional Host Permissions */}
       <section className="rounded-lg border border-slate-800 bg-[#0f172a] p-4">
-        <h2 className="text-sm font-semibold text-slate-100">Optional Platform Host Permissions</h2>
-        <p className="mt-0.5 text-xs text-slate-400">
-          Current-tab click extraction uses activeTab with zero upfront host access. Grant platform permissions only if you want multi-tab discovery or bulk synchronization.
-        </p>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-100">
+              Optional Platform Host Permissions ({grantedPlatformCount}/{platforms.length} granted)
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-400">
+              Grant individual AI platforms below or enable all supported AI sites in one click for seamless extraction, scroll loading, and multi-chat sync.
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={handleAllowAllPlatforms}
+              className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 active:scale-[0.98]"
+            >
+              Allow All Supported AI Sites
+            </button>
+            {grantedPlatformCount > 0 && (
+              <button
+                type="button"
+                onClick={handleRevokeAllPlatforms}
+                className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-700"
+              >
+                Revoke All
+              </button>
+            )}
+          </div>
+        </div>
         <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
           {platforms.map((p) => {
-            const granted = p.optionalHostPermissions.every((o) => grantedOrigins.has(o));
+            const granted = p.optionalHostPermissions.every((o) => isOriginPatternGranted(o, grantedOrigins));
             return (
               <div
                 key={p.id}

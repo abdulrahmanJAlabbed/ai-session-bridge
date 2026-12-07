@@ -79,6 +79,7 @@ test.describe('AI Session Bridge — Real Chromium MV3 Unpacked E2E', () => {
       });
       await expect(sidePanel.getByRole('heading', { name: 'AI Session Bridge' })).toBeVisible();
       await expect(sidePanel.getByText('Local-first portability workbench')).toBeVisible();
+      await expect(sidePanel.getByRole('button', { name: /Extract All Chats/ })).toBeVisible();
 
       // Import a realistic sanitized ChatGPT official export JSON through the Extract tab
       await sidePanel.getByRole('button', { name: 'Extract', exact: true }).click();
@@ -169,8 +170,9 @@ test.describe('AI Session Bridge — Real Chromium MV3 Unpacked E2E', () => {
       await sidePanel.screenshot({ path: path.join(SCREENSHOTS_DIR, 'sidepanel-dashboard.png') });
 
       // Library tab renders imported conversations and live search filters cleanly
-      await sidePanel.getByRole('button', { name: 'Library', exact: true }).click();
-      await expect(sidePanel.getByRole('button', { name: 'Library', exact: true })).toHaveAttribute('aria-current', 'page');
+      const nav = sidePanel.getByRole('navigation', { name: 'Workspace views' });
+      await nav.getByRole('button', { name: 'Library', exact: true }).click();
+      await expect(nav.getByRole('button', { name: 'Library', exact: true })).toHaveAttribute('aria-current', 'page');
       await expect(sidePanel.getByText('MV3 Least-Privilege Architecture')).toBeVisible();
       await expect(sidePanel.getByText('Multilingual Voice & Offscreen MediaRecorder')).toBeVisible();
       await sidePanel.waitForTimeout(220);
@@ -198,9 +200,21 @@ test.describe('AI Session Bridge — Real Chromium MV3 Unpacked E2E', () => {
         optionsPage.getByRole('heading', { name: /AI Session Bridge — Privacy, Permissions & Brain OS Bridge/ })
       ).toBeVisible();
       await expect(optionsPage.getByText('Optional Platform Host Permissions')).toBeVisible();
+      await expect(optionsPage.getByRole('button', { name: 'Allow All Supported AI Sites' })).toBeVisible();
       await expect(optionsPage.getByText('ChatGPT').first()).toBeVisible();
       await expect(optionsPage.getByText('Claude').first()).toBeVisible();
       await expect(optionsPage.getByText('Gemini').first()).toBeVisible();
+
+      // Verify Chrome MV3 accepts every declared optional_host_permission + 'tabs' in chrome.permissions.contains()
+      const permsValid = await optionsPage.evaluate(async () => {
+        const manifest = chrome.runtime.getManifest();
+        const origins = manifest.optional_host_permissions ?? [];
+        const hasAll = await chrome.permissions.contains({ origins, permissions: ['tabs'] });
+        return { count: origins.length, hasAll };
+      });
+      expect(permsValid.count).toBeGreaterThanOrEqual(20);
+      expect(typeof permsValid.hasAll).toBe('boolean');
+
       await optionsPage.screenshot({ path: path.join(SCREENSHOTS_DIR, 'options-permissions.png'), fullPage: true });
 
       expect(pageErrors, `Unexpected uncaught page errors: ${pageErrors.join('; ')}`).toEqual([]);
@@ -285,6 +299,140 @@ test.describe('AI Session Bridge — Real Chromium MV3 Unpacked E2E', () => {
     } finally {
       await context.close();
       server.close();
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('executes bundled MV3 extractor.js against a live lazy-loading Gemini infinite-scroller fixture in Chromium', async () => {
+    const geminiHtml = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Google Gemini</title>
+    <style>
+      body { margin: 0; display: flex; height: 600px; overflow: hidden; }
+      bard-sidenav { width: 240px; height: 600px; display: block; }
+      #sidebar-scroller { height: 600px; overflow-y: auto; display: block; }
+      chat-window { flex: 1; height: 600px; display: block; }
+      #chat-history { height: 600px; overflow-y: auto; display: block; }
+      .conversation-container { min-height: 220px; padding: 16px; border-bottom: 1px solid #333; }
+      .sidebar-spacer { height: 1400px; }
+    </style>
+  </head>
+  <body>
+    <bard-sidenav>
+      <infinite-scroller id="sidebar-scroller">
+        <a href="/app/conv_sidebar_1"><span class="conversation-title">Sidebar Chat One</span></a>
+        <div class="sidebar-spacer"></div>
+      </infinite-scroller>
+    </bard-sidenav>
+    <chat-window>
+      <infinite-scroller id="chat-history" class="chat-history">
+        <div class="conversation-container" id="turn_3">
+          <user-query><div class="query-text">Turn 3 prompt</div><button>Edit</button></user-query>
+          <model-response><message-content><p>Turn 3 answer</p></message-content><button>Copy</button></model-response>
+        </div>
+        <div class="conversation-container" id="turn_4">
+          <user-query><div class="query-text">Turn 4 prompt</div><button>Edit</button></user-query>
+          <model-response><message-content><p>Turn 4 answer</p></message-content><button>Copy</button></model-response>
+        </div>
+        <div class="conversation-container" id="turn_5">
+          <user-query><div class="query-text">Turn 5 prompt</div><button>Edit</button></user-query>
+          <model-response><message-content><p>Turn 5 answer</p></message-content><button>Copy</button></model-response>
+        </div>
+      </infinite-scroller>
+      <rich-textarea><div class="ql-editor" contenteditable="true"></div></rich-textarea>
+    </chat-window>
+    <script>
+      const sidebar = document.getElementById('sidebar-scroller');
+      const chat = document.getElementById('chat-history');
+      sidebar.scrollTop = 250;
+      chat.scrollTop = chat.scrollHeight;
+      let loadedOlder = false;
+      chat.addEventListener('scroll', () => {
+        if (!loadedOlder && chat.scrollTop <= 5) {
+          loadedOlder = true;
+          setTimeout(() => {
+            const older = document.createElement('div');
+            older.innerHTML = \`
+              <div class="conversation-container" id="turn_1">
+                <user-query><div class="query-text">Oldest Turn 1 prompt</div><button>Edit</button></user-query>
+                <model-response><message-content><p>Oldest Turn 1 answer</p></message-content><button>Copy</button></model-response>
+              </div>
+              <div class="conversation-container" id="turn_2">
+                <user-query><div class="query-text">Older Turn 2 prompt</div><button>Edit</button></user-query>
+                <model-response><message-content><p>Older Turn 2 answer</p></message-content><button>Copy</button></model-response>
+              </div>
+            \`;
+            const prevH = chat.scrollHeight;
+            while (older.lastElementChild) {
+              chat.prepend(older.lastElementChild);
+            }
+            chat.scrollTop += (chat.scrollHeight - prevH);
+          }, 180);
+        }
+      });
+    </script>
+  </body>
+</html>`;
+
+    const { context, userDataDir } = await launchExtensionContext();
+    try {
+      const page = await context.newPage();
+      await page.setViewportSize({ width: 1100, height: 600 });
+      await page.route('https://gemini.google.com/app/a9c603a510094fc1', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: geminiHtml,
+        });
+      });
+      await page.goto('https://gemini.google.com/app/a9c603a510094fc1', { waitUntil: 'domcontentloaded' });
+      await page.addScriptTag({ content: fs.readFileSync(path.join(EXTENSION_PATH, 'extractor.js'), 'utf8') });
+
+      const out = await page.evaluate(async () => {
+        const api = (window as unknown as {
+          __AI_SESSION_BRIDGE_EXTRACTOR__?: {
+            extract: () => Promise<unknown>;
+            discover: () => unknown;
+            diagnose: () => unknown;
+          };
+        }).__AI_SESSION_BRIDGE_EXTRACTOR__;
+        if (!api) throw new Error('Extractor missing');
+        const res = await api.extract();
+        const disc = api.discover();
+        const sidebarTop = document.getElementById('sidebar-scroller')?.scrollTop ?? -1;
+        return { res, disc, sidebarTop };
+      });
+
+      const payload = out as {
+        sidebarTop: number;
+        disc: { conversations: Array<{ id: string }> };
+        res: {
+          platform: string;
+          conversation: {
+            title?: string;
+            messages: Array<{ id: string; role: string; blocks: Array<{ type: string; text?: string; markdown?: string }> }>;
+            extractionReport?: { completeness?: string; warnings?: string[] };
+          };
+        };
+      };
+
+      expect(payload.res.platform).toBe('gemini');
+      // Sidebar scroller must remain untouched!
+      expect(payload.sidebarTop).toBe(250);
+      // All 10 turns (4 lazily prepended + 6 initial) must be extracted in chronological order!
+      expect(payload.res.conversation.messages.length).toBe(10);
+      expect(JSON.stringify(payload.res.conversation.messages[0])).toContain('Oldest Turn 1 prompt');
+      expect(JSON.stringify(payload.res.conversation.messages[9])).toContain('Turn 5 answer');
+      // Scroll debug log attached
+      expect(payload.res.conversation.extractionReport?.warnings?.some((w) => w.startsWith('[scroll]'))).toBe(true);
+      // Sidebar discovery found BOTH sidebar link AND current URL
+      const discIds = payload.disc.conversations.map((c) => c.id);
+      expect(discIds).toContain('conv_sidebar_1');
+      expect(discIds).toContain('a9c603a510094fc1');
+    } finally {
+      await context.close();
       fs.rmSync(userDataDir, { recursive: true, force: true });
     }
   });

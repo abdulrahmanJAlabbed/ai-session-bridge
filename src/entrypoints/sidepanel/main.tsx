@@ -1,11 +1,13 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import {
   Archive,
+  ArrowsClockwise,
   ArrowsLeftRight,
   CheckCircle,
   DownloadSimple,
   GearSix,
+  Key,
   ListChecks,
   MagnifyingGlass,
   Microphone,
@@ -15,7 +17,9 @@ import {
   Plug,
   Pulse,
   ShieldCheck,
+  Stack,
   Stop,
+  TerminalWindow,
   UploadSimple,
   WarningCircle,
 } from '@phosphor-icons/react';
@@ -30,7 +34,9 @@ import type {
   AdapterDiagnosticReport,
   ExtractionJob,
   NormalizedConversation,
+  NormalizedMessage,
 } from '@/core/schema';
+import type { DiscoveredConversationSummary } from '@/core/adapters/types';
 import { LocalKnowledgeLibrary, type LibraryStorageStats } from '@/core/storage/library';
 import { buildSessionArchiveZip } from '@/core/archive/zip-exporter';
 import {
@@ -62,6 +68,10 @@ type ExportFormat = 'zip' | 'md' | 'json' | 'jsonl' | 'html' | 'txt' | 'csv' | '
 
 const library = new LocalKnowledgeLibrary('ai_session_bridge_v1');
 
+const ALL_AI_PLATFORMS = listPlatformsByPriority();
+const ALL_AI_ORIGINS = Array.from(new Set(ALL_AI_PLATFORMS.flatMap((p) => p.optionalHostPermissions)));
+const QUICK_GRANT_PLATFORMS: PlatformId[] = ['gemini', 'chatgpt', 'claude', 'grok'];
+
 function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -71,11 +81,50 @@ function downloadBlob(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function previewMessageText(msg: NormalizedMessage | undefined): string {
+  if (!msg) return '';
+  for (const b of msg.blocks) {
+    const raw =
+      ('text' in b && typeof b.text === 'string' && b.text) ||
+      ('markdown' in b && typeof b.markdown === 'string' && b.markdown) ||
+      ('code' in b && typeof b.code === 'string' && b.code) ||
+      '';
+    const trimmed = raw.replace(/\s+/g, ' ').trim();
+    if (trimmed) return trimmed.slice(0, 120);
+  }
+  return '';
+}
+
+function originFromUrl(url: string): string | null {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    return `${u.origin}/*`;
+  } catch {
+    return null;
+  }
+}
+
+function isOriginPatternGranted(pattern: string, granted: Set<string>): boolean {
+  if (granted.has(pattern)) return true;
+  try {
+    const u = new URL(pattern.replace(/\*$/, ''));
+    return granted.has(`${u.origin}/*`);
+  } catch {
+    return false;
+  }
+}
+
 function SidePanelApp() {
   const [activeTab, setActiveTab] = useState<TabKey>('dashboard');
   const [activePlatform, setActivePlatform] = useState<PlatformId>('generic');
   const [activeUrl, setActiveUrl] = useState<string>('');
   const [activeTabId, setActiveTabId] = useState<number | undefined>(undefined);
+  const [hostGranted, setHostGranted] = useState<boolean>(false);
+  const [grantedOrigins, setGrantedOrigins] = useState<Set<string>>(new Set());
+  const [needsPermissionOrigin, setNeedsPermissionOrigin] = useState<string | null>(null);
+  const [showPermissionHelper, setShowPermissionHelper] = useState<boolean>(false);
+
   const [conversations, setConversations] = useState<NormalizedConversation[]>([]);
   const [stats, setStats] = useState<LibraryStorageStats | null>(null);
   const [jobs, setJobs] = useState<ExtractionJob[]>([]);
@@ -83,6 +132,19 @@ function SidePanelApp() {
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [busy, setBusy] = useState<boolean>(false);
   const [diagReport, setDiagReport] = useState<AdapterDiagnosticReport | null>(null);
+  const [latestExtracted, setLatestExtracted] = useState<NormalizedConversation | null>(null);
+  const [extractionLogs, setExtractionLogs] = useState<string[]>([]);
+  const [showLogs, setShowLogs] = useState<boolean>(false);
+
+  // Bulk auto-navigation state
+  const [discoveredChats, setDiscoveredChats] = useState<DiscoveredConversationSummary[]>([]);
+  const [bulkRunning, setBulkRunning] = useState<boolean>(false);
+  const [bulkPaused, setBulkPaused] = useState<boolean>(false);
+  const [bulkCurrentLabel, setBulkCurrentLabel] = useState<string>('');
+  const [bulkCompleted, setBulkCompleted] = useState<number>(0);
+  const [bulkTotal, setBulkTotal] = useState<number>(0);
+  const bulkAbortRef = useRef<boolean>(false);
+  const bulkPausedRef = useRef<boolean>(false);
 
   // Extract controls
   const [exportFormat, setExportFormat] = useState<ExportFormat>('zip');
@@ -112,11 +174,40 @@ function SidePanelApp() {
   const descriptor = PLATFORM_REGISTRY[activePlatform];
   const voiceCaps = useMemo(() => assessPlatformVoiceCapabilities(activePlatform), [activePlatform]);
 
-  const refreshLibrary = async () => {
+  const appendLog = useCallback((line: string) => {
+    const ts = new Date().toLocaleTimeString();
+    setExtractionLogs((prev) => [...prev.slice(-79), `[${ts}] ${line}`]);
+  }, []);
+
+  const refreshLibrary = useCallback(async () => {
     setConversations(library.listConversations());
     setJobs(library.listJobs());
     setStats(await library.getStats());
-  };
+  }, []);
+
+  const syncPermissionsAndTab = useCallback(() => {
+    if (typeof chrome === 'undefined') return;
+    if (chrome.permissions?.getAll) {
+      chrome.permissions.getAll((perms) => {
+        setGrantedOrigins(new Set(perms.origins ?? []));
+      });
+    }
+    if (chrome.runtime?.sendMessage) {
+      chrome.runtime.sendMessage({ type: 'GET_ACTIVE_TAB_INFO' }, (resp) => {
+        if (chrome.runtime.lastError) return;
+        if (resp?.ok) {
+          setActivePlatform((resp.platform as PlatformId) || 'generic');
+          setActiveUrl(String(resp.url || ''));
+          setActiveTabId(typeof resp.tabId === 'number' ? resp.tabId : undefined);
+          setHostGranted(Boolean(resp.hostGranted));
+          if (resp.hostGranted) {
+            setShowPermissionHelper(false);
+            setNeedsPermissionOrigin(null);
+          }
+        }
+      });
+    }
+  }, []);
 
   useEffect(() => {
     (async () => {
@@ -125,21 +216,41 @@ function SidePanelApp() {
       if (typeof chrome !== 'undefined' && chrome.storage?.local) {
         chrome.storage.local.get(['brainOsPolicy'], (res) => {
           if (res?.brainOsPolicy) {
-            setBridgePolicy({ ...DEFAULT_BRAIN_OS_POLICY, ...(res.brainOsPolicy as Partial<BrainOsPermissionPolicy>) });
+            setBridgePolicy({
+              ...DEFAULT_BRAIN_OS_POLICY,
+              ...(res.brainOsPolicy as Partial<BrainOsPermissionPolicy>),
+            });
           }
         });
       }
-      if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-        chrome.runtime.sendMessage({ type: 'GET_ACTIVE_TAB_INFO' }, (resp) => {
-          if (resp?.ok) {
-            setActivePlatform((resp.platform as PlatformId) || 'generic');
-            setActiveUrl(String(resp.url || ''));
-            setActiveTabId(typeof resp.tabId === 'number' ? resp.tabId : undefined);
-          }
-        });
-      }
+      syncPermissionsAndTab();
     })();
-  }, []);
+
+    const onMessage = (msg: Record<string, unknown>) => {
+      if (msg?.type === 'ACTIVE_TAB_UPDATED') {
+        setActivePlatform((msg.platform as PlatformId) || 'generic');
+        setActiveUrl(String(msg.url || ''));
+        setActiveTabId(typeof msg.tabId === 'number' ? msg.tabId : undefined);
+        setHostGranted(Boolean(msg.hostGranted));
+        if (msg.hostGranted) {
+          setShowPermissionHelper(false);
+          setNeedsPermissionOrigin(null);
+        }
+      }
+    };
+    const onFocus = () => syncPermissionsAndTab();
+
+    chrome.runtime?.onMessage?.addListener(onMessage);
+    chrome.permissions?.onAdded?.addListener(syncPermissionsAndTab);
+    chrome.permissions?.onRemoved?.addListener(syncPermissionsAndTab);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      chrome.runtime?.onMessage?.removeListener(onMessage);
+      chrome.permissions?.onAdded?.removeListener(syncPermissionsAndTab);
+      chrome.permissions?.onRemoved?.removeListener(syncPermissionsAndTab);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [refreshLibrary, syncPermissionsAndTab]);
 
   const filteredConversations = useMemo(
     () =>
@@ -158,46 +269,307 @@ function SidePanelApp() {
 
   const duplicateGroups = useMemo(() => library.findDuplicateConversations(), [conversations]);
 
-  const handleExtractActiveTab = async () => {
-    setBusy(true);
+  /**
+   * Synchronous user-gesture permission request helper.
+   * Must be invoked directly from a button onClick before unrelated awaits so Chrome keeps the user gesture.
+   */
+  const requestOriginsInline = async (
+    origins: string[],
+    label: string,
+    includeTabs = false
+  ): Promise<boolean> => {
+    if (typeof chrome === 'undefined' || !chrome.permissions?.request) return false;
     setErrorMessage('');
-    setStatusMessage('Extracting conversation from active tab...');
+    try {
+      const granted = await chrome.permissions.request(
+        includeTabs ? { origins, permissions: ['tabs'] } : { origins }
+      );
+      syncPermissionsAndTab();
+      if (granted) {
+        setShowPermissionHelper(false);
+        setNeedsPermissionOrigin(null);
+        setStatusMessage(`Access granted for ${label}. Ready to extract!`);
+        appendLog(`Permission granted for ${label} (${origins.length} origin pattern(s)).`);
+      } else {
+        setErrorMessage(`Permission prompt for ${label} was dismissed.`);
+      }
+      return granted;
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  };
+
+  /**
+   * Checks if we know the active tab's origin and don't have permission yet; if so, requests it
+   * synchronously on the user's click before calling the background script.
+   */
+  const ensureKnownOriginPermissionOnGesture = async (): Promise<boolean> => {
+    const knownOrigins =
+      activePlatform !== 'generic' && descriptor.optionalHostPermissions.length > 0
+        ? descriptor.optionalHostPermissions
+        : (() => {
+            const p = originFromUrl(activeUrl);
+            return p ? [p] : [];
+          })();
+    if (knownOrigins.length === 0) return true; // activeUrl hidden — try background / show helper on failure
+    if (hostGranted || knownOrigins.every((o) => isOriginPatternGranted(o, grantedOrigins))) return true;
+    return requestOriginsInline(knownOrigins, descriptor.name || knownOrigins[0]!, false);
+  };
+
+  const handlePermissionErrorResponse = (resp: Record<string, unknown> | undefined) => {
+    const raw = String(resp?.error || '');
+    if (resp?.needsPermission || /Cannot access contents of the page|Host permission needed|request permission/i.test(raw)) {
+      setShowPermissionHelper(true);
+      setNeedsPermissionOrigin(
+        typeof resp?.originPattern === 'string' && resp.originPattern
+          ? resp.originPattern
+          : originFromUrl(activeUrl)
+      );
+    }
+  };
+
+  const handleExtractActiveTab = async () => {
+    setErrorMessage('');
+    // Request permission synchronously on user gesture if we already know the active origin isn't granted
+    const okPerm = await ensureKnownOriginPermissionOnGesture();
+    if (!okPerm) return;
+
+    setBusy(true);
+    setStatusMessage('Scrolling up to load full chat history & extracting...');
+    appendLog(`Starting current-chat extraction on ${descriptor.name} (${activeUrl || 'active tab'})...`);
     try {
       if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
         throw new Error('Active tab extraction requires running inside Chrome Extension context.');
       }
       const resp = await chrome.runtime.sendMessage({ type: 'EXTRACT_ACTIVE_TAB' });
       if (!resp?.ok || !resp.data?.conversation) {
+        handlePermissionErrorResponse(resp);
         throw new Error(resp?.error || 'Could not extract conversation from active tab.');
       }
       const conv = resp.data.conversation as NormalizedConversation;
+      const scrollLogs = (conv.extractionReport?.warnings ?? []).filter((w) => w.startsWith('[scroll]'));
+      for (const l of scrollLogs) appendLog(l);
+
       await library.saveConversation(conv);
       for (const proj of resp.data.projects ?? []) {
         await library.saveProject(proj);
       }
+      setLatestExtracted(conv);
       setSelectedConvId(conv.id);
       await refreshLibrary();
-      setStatusMessage(
-        `Extracted ${conv.messages.length} messages (${conv.extractionReport?.completeness ?? 'unverified'}).`
-      );
+      syncPermissionsAndTab();
+
+      if (conv.messages.length === 0) {
+        setShowLogs(true);
+        setErrorMessage(
+          `Connected to ${descriptor.name}, but 0 messages were detected on this page. Open a conversation with messages or click Diagnose.`
+        );
+        setStatusMessage('');
+      } else {
+        setStatusMessage(
+          `Extracted "${conv.title || conv.id}" — ${conv.messages.length} message(s), ${conv.artifacts?.length ?? 0} artifact(s) (${conv.extractionReport?.completeness ?? 'unverified'}).`
+        );
+        appendLog(
+          `Done: saved "${conv.title || conv.id}" (${conv.messages.length} msgs, completeness=${conv.extractionReport?.completeness ?? 'unverified'}).`
+        );
+      }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/Cannot access contents of the page|Host permission needed/i.test(msg)) {
+        setShowPermissionHelper(true);
+      }
+      setErrorMessage(msg);
       setStatusMessage('');
+      appendLog(`ERROR: ${msg}`);
     } finally {
       setBusy(false);
     }
   };
 
-  const handleRunDiagnostics = async () => {
-    setBusy(true);
+  /**
+   * Discovers all accessible conversations in the sidebar/platform and sequentially navigates
+   * through EVERY conversation to scroll-load, extract, and save them to IndexedDB with live
+   * checkpoints, Pause/Resume, and Stop!
+   */
+  const handleDiscoverAndExtractAll = async () => {
     setErrorMessage('');
+    const okPerm = await ensureKnownOriginPermissionOnGesture();
+    if (!okPerm) return;
+
+    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+      setErrorMessage('Bulk auto-navigation requires running inside Chrome Extension context.');
+      return;
+    }
+
+    setBusy(true);
+    setBulkRunning(true);
+    setBulkPaused(false);
+    bulkAbortRef.current = false;
+    bulkPausedRef.current = false;
+    setStatusMessage('Discovering conversations in sidebar...');
+    appendLog(`Starting Discover & Auto-Navigate All on ${descriptor.name}...`);
+
+    const startingUrl = activeUrl;
+    const jobId = `job_${Date.now()}`;
+    let job: ExtractionJob = {
+      id: jobId,
+      platform: activePlatform,
+      mode: 'bulk',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      progress: {
+        conversationsDiscovered: 0,
+        conversationsCompleted: 0,
+        messagesExtracted: 0,
+        filesDownloaded: 0,
+        failedFiles: 0,
+        retryAttempts: 0,
+        warnings: [],
+        partialExport: false,
+      },
+    };
+
+    try {
+      const discResp = await chrome.runtime.sendMessage({ type: 'DISCOVER_ACTIVE_TAB' });
+      if (!discResp?.ok) {
+        handlePermissionErrorResponse(discResp);
+        throw new Error(discResp?.error || 'Could not discover conversations on this tab.');
+      }
+      const list = (discResp.data?.conversations ?? []) as DiscoveredConversationSummary[];
+      const discoveredProjects = discResp.data?.projects ?? [];
+      for (const proj of discoveredProjects) {
+        await library.saveProject(proj);
+      }
+      setDiscoveredChats(list);
+      appendLog(`Discovered ${list.length} conversation(s) and ${discoveredProjects.length} project(s)/Gem(s).`);
+
+      if (list.length === 0) {
+        setStatusMessage('No sidebar conversations found — open the site sidebar (or extracting current chat instead).');
+        setBulkRunning(false);
+        setBusy(false);
+        await handleExtractActiveTab();
+        return;
+      }
+
+      setBulkTotal(list.length);
+      setBulkCompleted(0);
+      job.progress!.conversationsDiscovered = list.length;
+      await library.saveJob(job);
+      await refreshLibrary();
+      setActiveTab('jobs');
+
+      let totalMsgs = 0;
+      let completed = 0;
+      let failed = 0;
+
+      for (let i = 0; i < list.length; i += 1) {
+        if (bulkAbortRef.current) {
+          appendLog('Bulk extraction stopped by user.');
+          break;
+        }
+        while (bulkPausedRef.current && !bulkAbortRef.current) {
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        if (bulkAbortRef.current) break;
+
+        const item = list[i]!;
+        setBulkCurrentLabel(`${i + 1}/${list.length}: ${item.title || item.id}`);
+        setStatusMessage(`Navigating & extracting (${i + 1}/${list.length}): ${item.title || item.id}`);
+        appendLog(`[${i + 1}/${list.length}] Navigating to ${item.url}`);
+
+        try {
+          const navResp = await chrome.runtime.sendMessage({
+            type: 'NAVIGATE_AND_EXTRACT_URL',
+            url: item.url,
+            tabId: activeTabId,
+            waitMs: 750,
+          });
+          if (!navResp?.ok || !navResp.data?.conversation) {
+            failed += 1;
+            job.progress!.failedFiles = failed;
+            appendLog(`  WARN failed "${item.title}": ${navResp?.error || 'no conversation returned'}`);
+          } else {
+            const conv = navResp.data.conversation as NormalizedConversation;
+            if (!conv.title || conv.title === 'Gemini') {
+              conv.title = item.title || conv.title;
+            }
+            await library.saveConversation(conv);
+            setLatestExtracted(conv);
+            completed += 1;
+            totalMsgs += conv.messages.length;
+            job.progress!.conversationsCompleted = completed;
+            job.progress!.messagesExtracted = totalMsgs;
+            appendLog(`  OK "${conv.title}" -> ${conv.messages.length} msg(s) (${conv.extractionReport?.completeness ?? 'unverified'})`);
+          }
+        } catch (itemErr) {
+          failed += 1;
+          job.progress!.failedFiles = failed;
+          appendLog(`  ERROR "${item.title}": ${itemErr instanceof Error ? itemErr.message : String(itemErr)}`);
+        }
+
+        setBulkCompleted(completed);
+        await library.saveJob(job);
+        await refreshLibrary();
+        // Polite delay between navigations to avoid triggering platform rate limits
+        if (i + 1 < list.length && !bulkAbortRef.current) {
+          await new Promise((r) => setTimeout(r, 550));
+        }
+      }
+
+      if (job.progress) {
+        job.progress.partialExport = bulkAbortRef.current || failed > 0;
+      }
+      job = {
+        ...job,
+        status: bulkAbortRef.current ? 'cancelled' : 'done',
+        finishedAt: new Date().toISOString(),
+      };
+      await library.saveJob(job);
+      await refreshLibrary();
+
+      // Return cleanly to the original URL if we navigated away
+      if (startingUrl && startingUrl.startsWith('https://') && !bulkAbortRef.current) {
+        await chrome.runtime.sendMessage({ type: 'NAVIGATE_TAB', url: startingUrl, tabId: activeTabId }).catch(() => {});
+      }
+
+      setStatusMessage(
+        bulkAbortRef.current
+          ? `Stopped after extracting ${completed}/${list.length} chat(s) (${totalMsgs} messages saved).`
+          : `Finished! Extracted ${completed}/${list.length} chat(s) (${totalMsgs} total messages saved to Library).`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMessage(msg);
+      setStatusMessage('');
+      job = { ...job, status: 'failed', finishedAt: new Date().toISOString() };
+      await library.saveJob(job).catch(() => {});
+      await refreshLibrary();
+    } finally {
+      setBulkRunning(false);
+      setBulkPaused(false);
+      setBulkCurrentLabel('');
+      setBusy(false);
+    }
+  };
+
+  const handleRunDiagnostics = async () => {
+    setErrorMessage('');
+    const okPerm = await ensureKnownOriginPermissionOnGesture();
+    if (!okPerm) return;
+
+    setBusy(true);
     try {
       if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
         throw new Error('Diagnostics require Chrome Extension tab context.');
       }
       const resp = await chrome.runtime.sendMessage({ type: 'DIAGNOSE_ACTIVE_TAB' });
-      if (!resp?.ok) throw new Error(resp?.error || 'Diagnostics failed.');
+      if (!resp?.ok) {
+        handlePermissionErrorResponse(resp);
+        throw new Error(resp?.error || 'Diagnostics failed.');
+      }
       setDiagReport(resp.data as AdapterDiagnosticReport);
+      appendLog(`Diagnostics: ${(resp.data as AdapterDiagnosticReport).message}`);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -214,7 +586,9 @@ function SidePanelApp() {
       const text = await file.text();
       const parsed = JSON.parse(text) as unknown;
       let imported: NormalizedConversation[] = [];
-      const first = Array.isArray(parsed) ? (parsed[0] as Record<string, unknown> | undefined) : (parsed as Record<string, unknown>);
+      const first = Array.isArray(parsed)
+        ? (parsed[0] as Record<string, unknown> | undefined)
+        : (parsed as Record<string, unknown>);
       if (first && 'mapping' in first) {
         imported = importChatGptOfficialExport(parsed);
       } else if (first && ('chat_messages' in first || 'uuid' in first)) {
@@ -229,7 +603,10 @@ function SidePanelApp() {
         await library.saveConversation(c);
       }
       await refreshLibrary();
-      if (imported[0]) setSelectedConvId(imported[0].id);
+      if (imported[0]) {
+        setSelectedConvId(imported[0].id);
+        setLatestExtracted(imported[0]);
+      }
       setStatusMessage(`Imported ${imported.length} conversation(s) from ${file.name}.`);
     } catch (err) {
       setErrorMessage(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -239,44 +616,60 @@ function SidePanelApp() {
     }
   };
 
-  const handleExport = async (targets: NormalizedConversation[]) => {
+  const handleExport = async (targets: NormalizedConversation[], fmtOverride?: ExportFormat) => {
     if (targets.length === 0) {
       setErrorMessage('No conversations available to export.');
       return;
     }
+    const fmt = fmtOverride ?? exportFormat;
     setBusy(true);
     setErrorMessage('');
     try {
       const first = targets[0]!;
-      if (exportFormat === 'zip') {
+      if (fmt === 'zip') {
         const built = await buildSessionArchiveZip({
           conversations: targets,
           projects: library.listProjects(),
           blobs: library.getBlobStore(),
           redactSecretsEnabled,
         });
-        downloadBlob(new Blob([built.zipBytes as BlobPart], { type: 'application/zip' }), `ai-session-archive-${Date.now()}.zip`);
+        downloadBlob(
+          new Blob([built.zipBytes as BlobPart], { type: 'application/zip' }),
+          `ai-session-archive-${Date.now()}.zip`
+        );
         setStatusMessage(`Exported ZIP archive (${built.filesCount} files, SHA-256 verified).`);
-      } else if (exportFormat === 'md') {
+      } else if (fmt === 'md') {
         downloadBlob(new Blob([formatConversationMarkdown(first)], { type: 'text/markdown' }), `${first.id}.md`);
         setStatusMessage(`Exported ${first.id}.md`);
-      } else if (exportFormat === 'json') {
-        downloadBlob(new Blob([JSON.stringify(targets, null, 2)], { type: 'application/json' }), `conversations-${Date.now()}.json`);
+      } else if (fmt === 'json') {
+        downloadBlob(
+          new Blob([JSON.stringify(targets, null, 2)], { type: 'application/json' }),
+          `conversations-${Date.now()}.json`
+        );
         setStatusMessage(`Exported JSON (${targets.length} conversation(s)).`);
-      } else if (exportFormat === 'jsonl') {
-        downloadBlob(new Blob([formatConversationJsonl(first)], { type: 'application/x-ndjson' }), `${first.id}.jsonl`);
+      } else if (fmt === 'jsonl') {
+        downloadBlob(
+          new Blob([formatConversationJsonl(first)], { type: 'application/x-ndjson' }),
+          `${first.id}.jsonl`
+        );
         setStatusMessage(`Exported ${first.id}.jsonl`);
-      } else if (exportFormat === 'html') {
+      } else if (fmt === 'html') {
         downloadBlob(new Blob([formatConversationHtml(first)], { type: 'text/html' }), `${first.id}.html`);
         setStatusMessage(`Exported XSS-safe ${first.id}.html`);
-      } else if (exportFormat === 'txt') {
+      } else if (fmt === 'txt') {
         downloadBlob(new Blob([formatConversationPlainText(first)], { type: 'text/plain' }), `${first.id}.txt`);
         setStatusMessage(`Exported ${first.id}.txt`);
-      } else if (exportFormat === 'csv') {
-        downloadBlob(new Blob([formatConversationsCsv(targets)], { type: 'text/csv' }), `sessions-${Date.now()}.csv`);
+      } else if (fmt === 'csv') {
+        downloadBlob(
+          new Blob([formatConversationsCsv(targets)], { type: 'text/csv' }),
+          `sessions-${Date.now()}.csv`
+        );
         setStatusMessage(`Exported summary CSV (${targets.length} rows).`);
-      } else if (exportFormat === 'docx') {
-        downloadBlob(new Blob([formatConversationDocxXml(first)], { type: 'application/xml' }), `${first.id}.document.xml`);
+      } else if (fmt === 'docx') {
+        downloadBlob(
+          new Blob([formatConversationDocxXml(first)], { type: 'application/xml' }),
+          `${first.id}.document.xml`
+        );
         setStatusMessage(`Exported WordprocessingML XML for ${first.id}.`);
       }
     } catch (err) {
@@ -288,6 +681,9 @@ function SidePanelApp() {
 
   const handleSubmitInteraction = async () => {
     if (!userAuthorized || !promptDraft.trim()) return;
+    const okPerm = await ensureKnownOriginPermissionOnGesture();
+    if (!okPerm) return;
+
     setBusy(true);
     setErrorMessage('');
     try {
@@ -302,6 +698,7 @@ function SidePanelApp() {
         },
       });
       if (!resp?.ok || !resp.data?.ok) {
+        handlePermissionErrorResponse(resp);
         throw new Error(resp?.data?.error || resp?.error || 'Interaction failed.');
       }
       setStatusMessage(`Interaction ${actionId} completed.`);
@@ -374,6 +771,14 @@ function SidePanelApp() {
     { id: 'jobs', label: 'Jobs', icon: <ListChecks size={15} weight="regular" /> },
   ];
 
+  const activeOriginPattern = originFromUrl(activeUrl);
+  const currentSiteHasAccess =
+    hostGranted ||
+    (activePlatform !== 'generic' &&
+      descriptor.optionalHostPermissions.length > 0 &&
+      descriptor.optionalHostPermissions.every((o) => isOriginPatternGranted(o, grantedOrigins))) ||
+    (activeOriginPattern ? isOriginPatternGranted(activeOriginPattern, grantedOrigins) : false);
+
   return (
     <div className="flex min-h-[100dvh] flex-col bg-[#090d16] text-slate-100">
       {/* Header */}
@@ -387,15 +792,26 @@ function SidePanelApp() {
             <p className="text-[11px] text-slate-400">Local-first portability workbench</p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => chrome.runtime?.openOptionsPage?.()}
-          className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-700"
-          title="Permissions & Brain OS Settings"
-        >
-          <GearSix size={14} />
-          <span>Settings</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={syncPermissionsAndTab}
+            aria-label="Refresh active tab status"
+            title="Refresh active tab status"
+            className="inline-flex items-center justify-center rounded border border-slate-700 bg-slate-800 p-1 text-slate-300 transition hover:bg-slate-700"
+          >
+            <ArrowsClockwise size={14} />
+          </button>
+          <button
+            type="button"
+            onClick={() => chrome.runtime?.openOptionsPage?.()}
+            className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-700"
+            title="Permissions & Brain OS Settings"
+          >
+            <GearSix size={14} />
+            <span>Settings</span>
+          </button>
+        </div>
       </header>
 
       {/* Mandatory Visible Recording Indicator (Never Silent!) */}
@@ -427,7 +843,10 @@ function SidePanelApp() {
               key={item.id}
               type="button"
               aria-current={active ? 'page' : undefined}
-              onClick={() => setActiveTab(item.id)}
+              onClick={() => {
+                setActiveTab(item.id);
+                syncPermissionsAndTab();
+              }}
               className={`flex items-center justify-center gap-1.5 border-b-2 py-2 text-xs font-medium whitespace-nowrap transition ${
                 active
                   ? 'border-emerald-500 text-emerald-400'
@@ -441,9 +860,9 @@ function SidePanelApp() {
         })}
       </nav>
 
-      {/* Inline Status / Error Feedback */}
-      {(statusMessage || errorMessage) && (
-        <div className="px-3.5 pt-2.5">
+      {/* Inline Status / Error Feedback + Instant 1-Click Permission Grant */}
+      {(statusMessage || errorMessage || showPermissionHelper) && (
+        <div className="space-y-1.5 px-3.5 pt-2.5">
           {statusMessage && (
             <div className="flex items-center gap-2 rounded border border-emerald-800/70 bg-emerald-950/50 px-2.5 py-1.5 text-xs text-emerald-200">
               <CheckCircle size={15} className="shrink-0 text-emerald-400" />
@@ -451,9 +870,51 @@ function SidePanelApp() {
             </div>
           )}
           {errorMessage && (
-            <div className="mt-1.5 flex items-center gap-2 rounded border border-rose-800/70 bg-rose-950/50 px-2.5 py-1.5 text-xs text-rose-200">
-              <WarningCircle size={15} className="shrink-0 text-rose-400" />
+            <div className="flex items-start gap-2 rounded border border-rose-800/70 bg-rose-950/50 px-2.5 py-1.5 text-xs text-rose-200">
+              <WarningCircle size={15} className="mt-0.5 shrink-0 text-rose-400" />
               <span>{errorMessage}</span>
+            </div>
+          )}
+          {showPermissionHelper && (
+            <div className="space-y-2 rounded-lg border border-amber-700/70 bg-amber-950/40 p-2.5 text-xs text-amber-100">
+              <div className="flex items-center gap-1.5 font-semibold text-amber-200">
+                <Key size={14} weight="bold" />
+                <span>Grant Site Permission in 1 Click</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {needsPermissionOrigin && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ok = await requestOriginsInline([needsPermissionOrigin], descriptor.name, false);
+                      if (ok) await handleExtractActiveTab();
+                    }}
+                    className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-500"
+                  >
+                    Grant {descriptor.name} & Retry
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => requestOriginsInline(ALL_AI_ORIGINS, 'all supported AI sites', true)}
+                  className="rounded bg-amber-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-amber-500"
+                >
+                  Allow All Supported AI Sites
+                </button>
+                {QUICK_GRANT_PLATFORMS.map((pid) => {
+                  const p = PLATFORM_REGISTRY[pid];
+                  return (
+                    <button
+                      key={pid}
+                      type="button"
+                      onClick={() => requestOriginsInline(p.optionalHostPermissions, p.name, true)}
+                      className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                    >
+                      Grant {p.name.replace(/^Google\s+/, '')}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>
@@ -464,40 +925,77 @@ function SidePanelApp() {
         {activeTab === 'dashboard' && (
           <>
             <section className="rounded-lg border border-slate-800 bg-[#0f172a] p-3">
-              <div className="flex items-center justify-between">
-                <div>
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
                   <div className="text-[11px] font-medium text-slate-400">Detected Active Platform</div>
                   <div className="mt-0.5 text-sm font-semibold text-slate-100">{descriptor.name}</div>
                 </div>
-                <span className="rounded border border-emerald-700/60 bg-emerald-950/60 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
-                  {descriptor.priority > 0 ? `Priority ${descriptor.priority}` : 'Fallback'}
-                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {currentSiteHasAccess ? (
+                    <span className="rounded border border-emerald-700/60 bg-emerald-950/60 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+                      Access Granted
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (activeOriginPattern) {
+                          requestOriginsInline([activeOriginPattern], descriptor.name, true);
+                        } else {
+                          requestOriginsInline(ALL_AI_ORIGINS, 'all supported AI sites', true);
+                        }
+                      }}
+                      className="rounded border border-amber-600/70 bg-amber-950/70 px-2 py-0.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-900/70"
+                    >
+                      Grant Access
+                    </button>
+                  )}
+                </div>
               </div>
-              {activeUrl && (
+              {activeUrl ? (
                 <p className="mt-1 truncate text-[11px] text-slate-400" title={activeUrl}>
                   {activeUrl}
                 </p>
+              ) : (
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Click &ldquo;Grant Access&rdquo; or &ldquo;Extract Current Chat&rdquo; on an AI tab to connect.
+                </p>
               )}
-              <div className="mt-3 flex gap-2">
+
+              <div className="mt-3 space-y-2">
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleExtractActiveTab}
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-50"
+                  >
+                    <DownloadSimple size={15} weight="bold" />
+                    <span>{busy && !bulkRunning ? 'Scrolling & Extracting...' : 'Extract Current Chat'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleRunDiagnostics}
+                    className="inline-flex items-center justify-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 whitespace-nowrap hover:bg-slate-700 disabled:opacity-50"
+                  >
+                    <ShieldCheck size={15} />
+                    <span>Diagnose</span>
+                  </button>
+                </div>
+
+                {/* One-Click Auto-Navigate & Extract ALL Sidebar Chats */}
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={handleExtractActiveTab}
-                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-50"
+                  onClick={handleDiscoverAndExtractAll}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded border border-emerald-700/70 bg-emerald-950/50 px-3 py-1.5 text-xs font-semibold text-emerald-200 whitespace-nowrap transition hover:bg-emerald-900/60 active:scale-[0.98] disabled:opacity-50"
                 >
-                  <DownloadSimple size={15} weight="bold" />
-                  <span>Extract Current Chat</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={handleRunDiagnostics}
-                  className="inline-flex items-center justify-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 whitespace-nowrap hover:bg-slate-700 disabled:opacity-50"
-                >
-                  <ShieldCheck size={15} />
-                  <span>Diagnose</span>
+                  <Stack size={15} weight="bold" />
+                  <span>Extract All Chats (Auto-Navigate Sidebar)</span>
                 </button>
               </div>
+
               {diagReport && (
                 <div className="mt-2.5 rounded border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-[11px] text-slate-300">
                   <span className={diagReport.ok ? 'text-emerald-400' : 'text-amber-400'}>
@@ -507,6 +1005,62 @@ function SidePanelApp() {
                 </div>
               )}
             </section>
+
+            {/* Unmistakable Latest Extracted Chat Proof Card */}
+            {latestExtracted && (
+              <section className="space-y-2 rounded-lg border border-emerald-800/60 bg-[#0f172a] p-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-medium text-emerald-400">Latest Extracted Chat</div>
+                    <div className="truncate text-xs font-semibold text-slate-100">
+                      {latestExtracted.title || latestExtracted.id}
+                    </div>
+                  </div>
+                  <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium uppercase text-emerald-300">
+                    {latestExtracted.messages.length} msgs
+                  </span>
+                </div>
+                {latestExtracted.messages.length > 0 && (
+                  <div className="space-y-1 rounded border border-slate-800 bg-slate-950 p-2 text-[11px] text-slate-300">
+                    <div className="truncate">
+                      <span className="font-semibold text-slate-400">First:</span>{' '}
+                      {previewMessageText(latestExtracted.messages[0]) || '(non-text block)'}
+                    </div>
+                    {latestExtracted.messages.length > 1 && (
+                      <div className="truncate">
+                        <span className="font-semibold text-slate-400">Latest:</span>{' '}
+                        {previewMessageText(
+                          latestExtracted.messages[latestExtracted.messages.length - 1]
+                        ) || '(non-text block)'}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleExport([latestExtracted], 'zip')}
+                    className="flex-1 rounded bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                  >
+                    Download ZIP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExport([latestExtracted], 'md')}
+                    className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                  >
+                    .md
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('archive')}
+                    className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                  >
+                    Library
+                  </button>
+                </div>
+              </section>
+            )}
 
             <section className="grid grid-cols-3 gap-2">
               <div className="rounded-lg border border-slate-800 bg-[#0f172a] p-2.5">
@@ -528,6 +1082,28 @@ function SidePanelApp() {
                 </div>
               </div>
             </section>
+
+            {/* Collapsible Live Extraction & Scroll Debug Log */}
+            {extractionLogs.length > 0 && (
+              <section className="rounded-lg border border-slate-800 bg-[#0f172a] p-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowLogs((v) => !v)}
+                  className="flex w-full items-center justify-between text-xs font-medium text-slate-300"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <TerminalWindow size={14} className="text-emerald-400" />
+                    <span>Extraction &amp; Scroll Log ({extractionLogs.length})</span>
+                  </span>
+                  <span className="text-[11px] text-slate-400">{showLogs ? 'Hide' : 'Show'}</span>
+                </button>
+                {showLogs && (
+                  <pre className="mt-2 max-h-40 overflow-auto rounded bg-slate-950 p-2 font-mono text-[10px] leading-relaxed text-slate-300">
+                    {extractionLogs.join('\n')}
+                  </pre>
+                )}
+              </section>
+            )}
 
             <section className="rounded-lg border border-slate-800 bg-[#0f172a] p-3">
               <div className="text-xs font-semibold text-slate-200">Platform Capabilities ({descriptor.name})</div>
@@ -573,14 +1149,40 @@ function SidePanelApp() {
                 onChange={(e) => setExtractMode(e.target.value as typeof extractMode)}
                 className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
               >
-                <option value="current">Current Conversation</option>
-                <option value="selected">Selected Library Conversations</option>
-                <option value="project">Accessible Project</option>
-                <option value="bulk">All Accessible Platform Conversations</option>
+                <option value="current">Current Conversation (Scroll Up + Extract)</option>
+                <option value="bulk">All Accessible Platform Conversations (Auto-Navigate)</option>
+                <option value="project">Accessible Project / Gems + Conversations</option>
+                <option value="selected">Selected Library Conversation</option>
               </select>
             </div>
 
-            <div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  if (extractMode === 'bulk' || extractMode === 'project') {
+                    handleDiscoverAndExtractAll();
+                  } else if (extractMode === 'selected' && selectedConversation) {
+                    handleExport([selectedConversation]);
+                  } else {
+                    handleExtractActiveTab();
+                  }
+                }}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-emerald-500 disabled:opacity-50"
+              >
+                <Stack size={15} weight="bold" />
+                <span>
+                  {extractMode === 'bulk' || extractMode === 'project'
+                    ? 'Auto-Navigate & Extract All'
+                    : extractMode === 'selected'
+                      ? 'Export Selected'
+                      : 'Extract Current Chat'}
+                </span>
+              </button>
+            </div>
+
+            <div className="border-t border-slate-800 pt-3">
               <label htmlFor="export-fmt" className="block text-xs font-medium text-slate-300">
                 Output Archive Format
               </label>
@@ -608,7 +1210,7 @@ function SidePanelApp() {
                 onChange={(e) => setRedactSecretsEnabled(e.target.checked)}
                 className="accent-emerald-500"
               />
-              <span>Automatically redact API keys, JWTs & private keys</span>
+              <span>Automatically redact API keys, JWTs &amp; private keys</span>
             </label>
 
             <div className="flex gap-2">
@@ -616,10 +1218,10 @@ function SidePanelApp() {
                 type="button"
                 disabled={busy}
                 onClick={() => handleExport(conversations)}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-emerald-500 disabled:opacity-50"
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-100 whitespace-nowrap hover:bg-slate-700 disabled:opacity-50"
               >
                 <DownloadSimple size={15} weight="bold" />
-                <span>Export ({conversations.length})</span>
+                <span>Download Saved Archive ({conversations.length})</span>
               </button>
             </div>
 
@@ -706,7 +1308,7 @@ function SidePanelApp() {
                     onChange={(e) => setTransferDest(e.target.value as PlatformId)}
                     className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
                   >
-                    {listPlatformsByPriority().map((p) => (
+                    {ALL_AI_PLATFORMS.map((p) => (
                       <option key={p.id} value={p.id}>{p.name}</option>
                     ))}
                   </select>
@@ -747,7 +1349,7 @@ function SidePanelApp() {
             {/* Honest Voice Interop */}
             <section className="space-y-2 rounded-lg border border-slate-800 bg-[#0f172a] p-3">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-200">Voice & Tab Audio</span>
+                <span className="text-xs font-semibold text-slate-200">Voice &amp; Tab Audio</span>
                 <select
                   aria-label="Voice language"
                   value={voiceLang}
@@ -766,7 +1368,7 @@ function SidePanelApp() {
                   type="button"
                   onClick={handleToggleVoiceCapture}
                   className={`inline-flex w-full items-center justify-center gap-1.5 rounded px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap ${
-                    voiceActive ? 'bg-red-600 hover:bg-red-500' : 'bg-slate-800 border border-slate-700 hover:bg-slate-700'
+                    voiceActive ? 'bg-red-600 hover:bg-red-500' : 'border border-slate-700 bg-slate-800 hover:bg-slate-700'
                   }`}
                 >
                   {voiceActive ? <Stop size={15} weight="bold" /> : <Microphone size={15} weight="bold" />}
@@ -799,7 +1401,7 @@ function SidePanelApp() {
                 className="rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
               >
                 <option value="">All</option>
-                {listPlatformsByPriority().map((p) => (
+                {ALL_AI_PLATFORMS.map((p) => (
                   <option key={p.id} value={p.id}>{p.name}</option>
                 ))}
               </select>
@@ -824,7 +1426,7 @@ function SidePanelApp() {
               <div className="rounded-lg border border-slate-800 bg-[#0f172a] p-5 text-center">
                 <p className="text-xs font-medium text-slate-300">No archived sessions yet</p>
                 <p className="mt-1 text-[11px] text-slate-400">
-                  Extract the current tab or import an official ChatGPT, Claude, or Gemini export JSON.
+                  Extract the current tab, auto-navigate all sidebar chats, or import an official ChatGPT, Claude, or Gemini export JSON.
                 </p>
               </div>
             ) : (
@@ -880,12 +1482,95 @@ function SidePanelApp() {
         )}
 
         {activeTab === 'jobs' && (
-          <section className="space-y-2">
+          <section className="space-y-2.5">
+            {bulkRunning && (
+              <div className="space-y-2 rounded-lg border border-emerald-700/70 bg-emerald-950/30 p-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-emerald-300">
+                    {bulkPaused ? 'Bulk Auto-Navigate Paused' : 'Auto-Navigating & Extracting...'}
+                  </span>
+                  <span className="tabular-nums text-[11px] text-slate-200">
+                    {bulkCompleted}/{bulkTotal}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded bg-slate-800">
+                  <div
+                    className="h-full bg-emerald-500 transition-all"
+                    style={{ width: `${bulkTotal > 0 ? Math.round((bulkCompleted / bulkTotal) * 100) : 0}%` }}
+                  />
+                </div>
+                {bulkCurrentLabel && (
+                  <p className="truncate text-[11px] text-slate-300">{bulkCurrentLabel}</p>
+                )}
+                <div className="flex gap-1.5">
+                  {!bulkPaused ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        bulkPausedRef.current = true;
+                        setBulkPaused(true);
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-700"
+                    >
+                      <Pause size={12} /> Pause
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        bulkPausedRef.current = false;
+                        setBulkPaused(false);
+                      }}
+                      className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                    >
+                      <Play size={12} /> Resume
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      bulkAbortRef.current = true;
+                      bulkPausedRef.current = false;
+                      setBulkPaused(false);
+                    }}
+                    className="inline-flex items-center gap-1 rounded bg-rose-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-600"
+                  >
+                    <Stop size={12} /> Stop
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleDiscoverAndExtractAll}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-emerald-500 disabled:opacity-50"
+            >
+              <Stack size={15} weight="bold" />
+              <span>Discover &amp; Auto-Navigate All Sidebar Chats</span>
+            </button>
+
+            {discoveredChats.length > 0 && (
+              <div className="rounded-lg border border-slate-800 bg-[#0f172a] p-2.5 text-[11px] text-slate-300">
+                <div className="font-semibold text-slate-200">
+                  Last Discovered Sidebar List ({discoveredChats.length})
+                </div>
+                <ul className="mt-1.5 max-h-28 space-y-0.5 overflow-auto text-slate-400">
+                  {discoveredChats.slice(0, 25).map((d) => (
+                    <li key={d.id} className="truncate">
+                      • {d.title || d.id}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
             {jobs.length === 0 ? (
               <div className="rounded-lg border border-slate-800 bg-[#0f172a] p-5 text-center">
-                <p className="text-xs font-medium text-slate-300">No bulk extraction jobs running</p>
+                <p className="text-xs font-medium text-slate-300">No bulk extraction jobs yet</p>
                 <p className="mt-1 text-[11px] text-slate-400">
-                  Bulk jobs save checkpoints continuously so pause, resume, and browser restarts never lose work.
+                  Open the left sidebar on Gemini, ChatGPT, or Claude and click &ldquo;Discover &amp; Auto-Navigate All Sidebar Chats&rdquo; above.
                 </p>
               </div>
             ) : (
@@ -907,14 +1592,6 @@ function SidePanelApp() {
                       <span>Failed / Retries: {job.progress.failedFiles} / {job.progress.retryAttempts}</span>
                     </div>
                   )}
-                  <div className="mt-2 flex gap-1.5">
-                    <button type="button" className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200">
-                      <Pause size={12} /> Pause
-                    </button>
-                    <button type="button" className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200">
-                      <Play size={12} /> Resume
-                    </button>
-                  </div>
                 </div>
               ))
             )}

@@ -17,9 +17,9 @@ export interface VirtualScrollOptions<T> {
   signal?: AbortSignal;
   /** Progress callback after each scroll step. */
   onProgress?: (state: { collected: number; iteration: number; scrollTop: number }) => void;
-  /** Safety ceiling on scroll iterations (default: 150). */
+  /** Safety ceiling on scroll iterations (default: 200). */
   maxIterations?: number;
-  /** Number of consecutive unchanged scroll states before concluding top reached (default: 3). */
+  /** Number of consecutive unchanged scroll states before concluding top reached (default: 4 live / 3 test). */
   maxStaleIterations?: number;
   /** Delay between scroll step and DOM settle check in ms (default: 120; 0 in unit tests). */
   stepDelayMs?: number;
@@ -34,22 +34,60 @@ export interface VirtualScrollResult<T> {
   reversedScroller: boolean;
   cancelled: boolean;
   warnings: string[];
+  debugLog: string[];
+}
+
+function getParentCrossingShadow(el: HTMLElement): HTMLElement | null {
+  if (el.parentElement) return el.parentElement;
+  const root = el.getRootNode?.();
+  if (root && 'host' in root && (root as ShadowRoot).host instanceof HTMLElement) {
+    return (root as ShadowRoot).host as HTMLElement;
+  }
+  return null;
+}
+
+function describeElement(el: HTMLElement | null): string {
+  if (!el) return 'null';
+  const tag = el.tagName.toLowerCase();
+  const id = el.id ? `#${el.id}` : '';
+  const cls =
+    typeof el.className === 'string' && el.className.trim()
+      ? `.${el.className.trim().split(/\s+/).slice(0, 2).join('.')}`
+      : '';
+  return `${tag}${id}${cls}(top=${Math.round(el.scrollTop)},h=${Math.round(el.scrollHeight)},ch=${Math.round(el.clientHeight)})`;
 }
 
 /**
- * Finds the nearest vertically scrollable ancestor container for a conversation element.
+ * Finds the nearest vertically scrollable ancestor container for a conversation element,
+ * crossing Shadow DOM boundaries and supporting custom scroll elements (e.g. Angular `infinite-scroller`).
  */
 export function findScrollableAncestor(startEl: Element | null): HTMLElement | null {
   let cur: HTMLElement | null = startEl instanceof HTMLElement ? startEl : null;
+  let bestStyled: HTMLElement | null = null;
+  let bestStyledRange = -1;
+  let bestFallback: HTMLElement | null = null;
+  let bestFallbackRange = -1;
+
   while (cur && cur !== document.body && cur !== document.documentElement) {
     const style = typeof getComputedStyle === 'function' ? getComputedStyle(cur) : null;
     const overflowY = style?.overflowY || cur.style.overflowY || '';
-    const canScroll = cur.scrollHeight > cur.clientHeight + 4;
+    const scrollRange = cur.scrollHeight - cur.clientHeight;
+    const canScroll = scrollRange > 4;
     if (canScroll && (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay')) {
-      return cur;
+      if (!bestStyled || (scrollRange > bestStyledRange + 40 && cur.clientHeight >= 120)) {
+        bestStyled = cur;
+        bestStyledRange = scrollRange;
+      }
+    } else if (canScroll && cur.clientHeight > 80) {
+      if (!bestFallback || scrollRange > bestFallbackRange + 40) {
+        bestFallback = cur;
+        bestFallbackRange = scrollRange;
+      }
     }
-    cur = cur.parentElement;
+    cur = getParentCrossingShadow(cur);
   }
+  if (bestStyled) return bestStyled;
+  if (bestFallback) return bestFallback;
   return document.scrollingElement instanceof HTMLElement
     ? document.scrollingElement
     : document.documentElement;
@@ -76,34 +114,70 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function triggerScrollEvents(container: HTMLElement, targetTop: number, deltaY: number, isLive: boolean): void {
+  container.scrollTop = targetTop;
+  if (isLive && typeof container.scrollTo === 'function') {
+    try {
+      container.scrollTo({ top: targetTop, behavior: 'instant' as ScrollBehavior });
+    } catch {
+      try {
+        container.scrollTo(0, targetTop);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  container.dispatchEvent(new Event('scroll', { bubbles: true }));
+  if (isLive && typeof WheelEvent !== 'undefined') {
+    try {
+      container.dispatchEvent(
+        new WheelEvent('wheel', { deltaY, deltaMode: 0, bubbles: true, cancelable: true })
+      );
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 /**
- * Progressive virtualized conversation harvester (Section 4):
- * - Captures currently rendered items BEFORE scrolling so virtualized windows never drop nodes.
- * - Handles both standard top-down scrollers AND column-reverse scrollers.
- * - Deduplicates by stable message key while preserving true chronological order across windows.
- * - Detects repeated scroll states, cancellation, missing scrollers, and max-iteration caps,
- *   NEVER falsely claiming `completeness: "complete"` when bounds cannot be established.
+ * Progressive bidirectional virtualized conversation harvester (Section 4):
+ * - Phase 1: Climbs progressively UP toward the oldest messages, triggering lazy-load history
+ *   RPCs (e.g. Gemini `infinite-scroller`) with patient settle polling so network fetches finish
+ *   before concluding the conversation start has been reached.
+ * - Phase 2 (live browser): Sweeps cleanly DOWN from top to bottom so messages below the initial
+ *   viewport (or remounted virtual slices) are also captured in exact chronological order.
+ * - Preserves zero-delay fast path (`stepDelayMs === 0`) for unit & stress benchmarks.
  */
 export async function harvestVirtualizedConversation<T>(
   opts: VirtualScrollOptions<T>
 ): Promise<VirtualScrollResult<T>> {
-  const maxIterations = opts.maxIterations ?? 150;
-  const maxStale = opts.maxStaleIterations ?? 3;
   const stepDelayMs = opts.stepDelayMs ?? 120;
+  const isLive = stepDelayMs > 0;
+  const maxIterations = opts.maxIterations ?? (isLive ? 220 : 150);
+  const maxStale = opts.maxStaleIterations ?? (isLive ? 5 : 3);
   const restorePos = opts.restoreScrollPosition ?? true;
   const warnings: string[] = [];
+  const debugLog: string[] = [];
+  const log = (msg: string) => {
+    debugLog.push(msg);
+    if (isLive && typeof console !== 'undefined' && console.info) {
+      console.info(`[AI Session Bridge] ${msg}`);
+    }
+  };
 
   const collectedMap = new Map<string, { orderHint: number; data: T }>();
-  const recordVisible = (): number => {
+  const recordVisible = (preferLatestOrder = false): number => {
     let added = 0;
     for (const item of opts.collectVisible()) {
       if (!collectedMap.has(item.stableKey)) {
         collectedMap.set(item.stableKey, { orderHint: item.orderHint, data: item.data });
         added += 1;
       } else {
-        // Keep earliest known orderHint when sweeping upward from bottom -> top
         const existing = collectedMap.get(item.stableKey)!;
-        if (item.orderHint < existing.orderHint) {
+        if (preferLatestOrder) {
+          existing.orderHint = item.orderHint;
+          existing.data = item.data;
+        } else if (item.orderHint < existing.orderHint) {
           existing.orderHint = item.orderHint;
         }
       }
@@ -112,9 +186,10 @@ export async function harvestVirtualizedConversation<T>(
   };
 
   // Step 1: Collect initially visible DOM messages before moving scroll position
-  recordVisible();
-
+  const initialCount = recordVisible();
   const container = opts.scrollContainer;
+  log(`start: container=${describeElement(container)} initialItems=${initialCount}`);
+
   if (!container) {
     warnings.push('No scrollable transcript container detected; extracted visible DOM only.');
     return {
@@ -124,6 +199,7 @@ export async function harvestVirtualizedConversation<T>(
       reversedScroller: false,
       cancelled: false,
       warnings,
+      debugLog,
     };
   }
 
@@ -132,6 +208,7 @@ export async function harvestVirtualizedConversation<T>(
   const canScroll = container.scrollHeight > container.clientHeight + 2;
 
   if (!canScroll) {
+    log(`non-scrollable container (h=${container.scrollHeight}, ch=${container.clientHeight}); returning ${collectedMap.size} items`);
     return {
       items: sortCollected(collectedMap),
       completeness: opts.isAtBeginning ? (opts.isAtBeginning() ? 'complete' : 'unverified') : 'complete',
@@ -139,6 +216,7 @@ export async function harvestVirtualizedConversation<T>(
       reversedScroller: reversed,
       cancelled: false,
       warnings,
+      debugLog,
     };
   }
 
@@ -149,7 +227,7 @@ export async function harvestVirtualizedConversation<T>(
   let confirmedBeginning = false;
 
   try {
-    // Sweep progressively toward the oldest messages, collecting each viewport slice
+    // Phase 1: Sweep progressively UP toward the oldest messages, triggering lazy history loads
     while (iterations < maxIterations) {
       if (opts.signal?.aborted) {
         cancelled = true;
@@ -166,12 +244,29 @@ export async function harvestVirtualizedConversation<T>(
         ? Math.max(-(container.scrollHeight - container.clientHeight), prevTop - stepPx)
         : Math.max(0, prevTop - stepPx);
 
-      container.scrollTop = targetTop;
-      container.dispatchEvent(new Event('scroll', { bubbles: false }));
+      triggerScrollEvents(container, targetTop, -stepPx, isLive);
 
-      await sleep(stepDelayMs);
-      const newlyAdded = recordVisible();
+      const atTargetTop = reversed
+        ? Math.abs(container.scrollTop) >= Math.max(0, container.scrollHeight - container.clientHeight - 2)
+        : container.scrollTop <= 2;
+
+      // CRITICAL for Gemini/ChatGPT lazy-load infinite scrollers:
+      // When hitting top (scrollTop <= 2) in a live browser, wait longer (450–550ms per probe)
+      // so the site's async RPC has time to fetch and prepend older messages!
+      const waitDuration = isLive && atTargetTop ? Math.max(stepDelayMs * 4, 480) : stepDelayMs;
+      await sleep(waitDuration);
+
+      const newlyAdded = recordVisible(false);
       iterations += 1;
+
+      const heightGrew = container.scrollHeight > prevHeight + 4;
+      const scrollShiftedAwayFromTop = !reversed && atTargetTop && container.scrollTop > 10;
+
+      if (newlyAdded > 0 || heightGrew || iterations === 1 || iterations % 10 === 0) {
+        log(
+          `up#${iterations}: top=${Math.round(prevTop)}->${Math.round(container.scrollTop)} h=${Math.round(prevHeight)}->${Math.round(container.scrollHeight)} +${newlyAdded} (total=${collectedMap.size})`
+        );
+      }
 
       opts.onProgress?.({
         collected: collectedMap.size,
@@ -181,28 +276,72 @@ export async function harvestVirtualizedConversation<T>(
 
       const atTopBound = reversed
         ? Math.abs(container.scrollTop) >= Math.max(0, container.scrollHeight - container.clientHeight - 2)
-        : container.scrollTop <= 1;
+        : container.scrollTop <= 2;
 
-      if (opts.isAtBeginning?.() && atTopBound && newlyAdded === 0) {
+      // Fast-path early exit ONLY in zero-delay test mode when sentinel explicitly confirms top;
+      // in live browsers always verify across `maxStale` probes so lazy RPCs are never cut off!
+      if (!isLive && opts.isAtBeginning?.() && atTopBound && newlyAdded === 0) {
         reachedTop = true;
         confirmedBeginning = true;
         break;
       }
 
+      const madeProgress = newlyAdded > 0 || heightGrew || scrollShiftedAwayFromTop;
       const unchanged =
+        !madeProgress &&
         container.scrollTop === prevTop &&
         container.scrollHeight === prevHeight &&
         collectedMap.size === prevCount;
 
-      if (unchanged || (atTopBound && newlyAdded === 0)) {
+      if (unchanged || (!madeProgress && atTopBound)) {
         staleStreak += 1;
+        if (isLive && atTopBound && staleStreak < maxStale) {
+          // Gently nudge down 80px and back to 0 to re-arm intersection/scroll observers on Angular/React
+          triggerScrollEvents(container, reversed ? 0 : Math.min(80, container.scrollHeight), 80, true);
+          await sleep(80);
+          triggerScrollEvents(container, reversed ? -(container.scrollHeight - container.clientHeight) : 0, -400, true);
+        }
         if (staleStreak >= maxStale) {
           reachedTop = atTopBound;
           confirmedBeginning = opts.isAtBeginning ? opts.isAtBeginning() : atTopBound;
+          log(`up-done after ${iterations} steps (stale=${staleStreak}, atTop=${atTopBound}, total=${collectedMap.size})`);
           break;
         }
       } else {
         staleStreak = 0;
+      }
+    }
+
+    // Phase 2 (live browser): Sweep cleanly DOWN from top -> bottom so messages below the initial
+    // viewport are captured too and orderHints reflect exact top-to-bottom chronology.
+    if (isLive && !cancelled && !reversed && iterations < maxIterations) {
+      const initialMaxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+      if (initialMaxTop > 40) {
+        const downStep = Math.max(320, Math.floor((container.clientHeight || 600) * 0.85));
+        let pos = 0;
+        let downSteps = 0;
+        const maxDownSteps = Math.min(200, Math.max(30, maxIterations - iterations));
+        while (downSteps < maxDownSteps) {
+          if (opts.signal?.aborted) {
+            cancelled = true;
+            break;
+          }
+          const currentMaxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+          const clamped = Math.min(pos, currentMaxTop);
+          triggerScrollEvents(container, clamped, downStep, true);
+          await sleep(Math.min(stepDelayMs, 110));
+          const added = recordVisible(true);
+          downSteps += 1;
+          iterations += 1;
+          if (added > 0) {
+            log(`down#${downSteps}: top=${Math.round(clamped)} +${added} (total=${collectedMap.size})`);
+          }
+          if (clamped >= Math.max(0, container.scrollHeight - container.clientHeight) - 2) {
+            break;
+          }
+          pos += downStep;
+        }
+        log(`down-done after ${downSteps} steps (final total=${collectedMap.size})`);
       }
     }
 
@@ -233,6 +372,7 @@ export async function harvestVirtualizedConversation<T>(
     reversedScroller: reversed,
     cancelled,
     warnings,
+    debugLog,
   };
 }
 
