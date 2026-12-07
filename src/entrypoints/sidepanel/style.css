@@ -2,4 +2,30 @@
 
 :root {
   color-scheme: dark;
+  --surface-canvas: #090d16;
+  --surface-elevated: #0f172a;
+  --surface-subtle: #162033;
+  --border-hairline: #1e293b;
+  --accent-emerald: #10b981;
+  --accent-emerald-hover: #059669;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+}
+
+body {
+  background-color: var(--surface-canvas);
+  color: var(--text-primary);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
