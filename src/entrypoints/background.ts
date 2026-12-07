@@ -5,7 +5,8 @@ export type BackgroundMessage =
   | { type: 'EXTRACT_ACTIVE_TAB' }
   | { type: 'DISCOVER_ACTIVE_TAB' }
   | { type: 'DIAGNOSE_ACTIVE_TAB' }
-  | { type: 'NAVIGATE_AND_EXTRACT_URL'; url: string; tabId?: number; waitMs?: number }
+  | { type: 'NAVIGATE_AND_EXTRACT_URL'; url: string; tabId?: number; waitMs?: number; conversationId?: string }
+  | { type: 'CANCEL_EXTRACTION'; tabId?: number }
   | { type: 'NAVIGATE_TAB'; url: string; tabId?: number }
   | { type: 'INTERACT_ACTIVE_TAB'; payload: Record<string, unknown> }
   | { type: 'START_TAB_AUDIO_CAPTURE'; tabId: number }
@@ -214,16 +215,44 @@ export default defineBackground(() => {
             const tab = msg.tabId ? await chrome.tabs.get(msg.tabId) : await getActiveTab();
             if (!tab?.id) throw new Error('No active browser tab found.');
             if (tab.url !== parsedUrl.toString()) {
-              const navDone = waitForTabNavigationComplete(tab.id, 15000);
-              await chrome.tabs.update(tab.id, { url: parsedUrl.toString() });
-              await navDone;
-              await new Promise((r) => setTimeout(r, msg.waitMs ?? 700));
+              // Prefer a real in-page click on the sidebar link (SPA navigation, like a user).
+              let opened = false;
+              try {
+                await ensureExtractorInjected(tab.id);
+                const r = await chrome.scripting.executeScript({
+                  target: { tabId: tab.id },
+                  args: [msg.conversationId ?? '', parsedUrl.toString()],
+                  func: (id: string, u: string) => window.__AI_SESSION_BRIDGE_EXTRACTOR__?.openConversation(id, u),
+                });
+                opened = Boolean((r[0]?.result as { ok?: boolean } | undefined)?.ok);
+              } catch {
+                opened = false;
+              }
+              if (!opened) {
+                const navDone = waitForTabNavigationComplete(tab.id, 15000);
+                await chrome.tabs.update(tab.id, { url: parsedUrl.toString() });
+                await navDone;
+                await new Promise((r) => setTimeout(r, msg.waitMs ?? 700));
+              }
             }
             await waitForTranscriptHydration(tab.id, 9000);
             const data = await runInTab(tab.id, async () => {
               return window.__AI_SESSION_BRIDGE_EXTRACTOR__?.extract();
             });
             sendResponse({ ok: true, data });
+            return;
+          }
+          case 'CANCEL_EXTRACTION': {
+            const tab = msg.tabId ? await chrome.tabs.get(msg.tabId).catch(() => null) : await getActiveTab();
+            if (tab?.id) {
+              await chrome.scripting
+                .executeScript({
+                  target: { tabId: tab.id },
+                  func: () => window.__AI_SESSION_BRIDGE_EXTRACTOR__?.cancel(),
+                })
+                .catch(() => {});
+            }
+            sendResponse({ ok: true });
             return;
           }
           case 'NAVIGATE_TAB': {

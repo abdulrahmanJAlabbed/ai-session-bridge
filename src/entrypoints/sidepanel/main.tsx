@@ -212,6 +212,12 @@ function SidePanelApp() {
   useEffect(() => {
     (async () => {
       await library.open();
+      // Any job still marked running/pending belongs to a closed panel — mark it interrupted
+      for (const stale of library.listJobs()) {
+        if (stale.status === 'running' || stale.status === 'pending') {
+          await library.saveJob({ ...stale, status: 'cancelled', finishedAt: new Date().toISOString() });
+        }
+      }
       await refreshLibrary();
       if (typeof chrome !== 'undefined' && chrome.storage?.local) {
         chrome.storage.local.get(['brainOsPolicy'], (res) => {
@@ -475,6 +481,29 @@ function SidePanelApp() {
       let completed = 0;
       let failed = 0;
 
+      const raceWithStop = <T,>(
+        p: Promise<T>,
+        timeoutMs: number
+      ): Promise<{ kind: 'value'; value: T } | { kind: 'stopped' } | { kind: 'timeout' }> =>
+        new Promise((resolve) => {
+          let done = false;
+          const finish = (r: { kind: 'value'; value: T } | { kind: 'stopped' } | { kind: 'timeout' }) => {
+            if (done) return;
+            done = true;
+            clearInterval(poll);
+            clearTimeout(timer);
+            resolve(r);
+          };
+          const poll = setInterval(() => {
+            if (bulkAbortRef.current) finish({ kind: 'stopped' });
+          }, 120);
+          const timer = setTimeout(() => finish({ kind: 'timeout' }), timeoutMs);
+          p.then(
+            (value) => finish({ kind: 'value', value }),
+            () => finish({ kind: 'value', value: undefined as T })
+          );
+        });
+
       for (let i = 0; i < list.length; i += 1) {
         if (bulkAbortRef.current) {
           appendLog('Bulk extraction stopped by user.');
@@ -491,12 +520,29 @@ function SidePanelApp() {
         appendLog(`[${i + 1}/${list.length}] Navigating to ${item.url}`);
 
         try {
-          const navResp = await chrome.runtime.sendMessage({
-            type: 'NAVIGATE_AND_EXTRACT_URL',
-            url: item.url,
-            tabId: activeTabId,
-            waitMs: 750,
-          });
+          const raced = await raceWithStop(
+            chrome.runtime.sendMessage({
+              type: 'NAVIGATE_AND_EXTRACT_URL',
+              url: item.url,
+              tabId: activeTabId,
+              waitMs: 750,
+              conversationId: item.id,
+            }),
+            150_000
+          );
+          if (raced.kind === 'stopped') {
+            appendLog('  Stop requested — cancelling the in-progress extraction.');
+            chrome.runtime.sendMessage({ type: 'CANCEL_EXTRACTION', tabId: activeTabId }).catch(() => {});
+            break;
+          }
+          if (raced.kind === 'timeout') {
+            failed += 1;
+            job.progress!.failedFiles = failed;
+            appendLog(`  WARN timed out after 150s on "${item.title}" — skipping to next chat.`);
+            chrome.runtime.sendMessage({ type: 'CANCEL_EXTRACTION', tabId: activeTabId }).catch(() => {});
+            continue;
+          }
+          const navResp = raced.value as Record<string, any> | undefined;
           if (!navResp?.ok || !navResp.data?.conversation) {
             failed += 1;
             job.progress!.failedFiles = failed;
@@ -539,6 +585,7 @@ function SidePanelApp() {
       };
       await library.saveJob(job);
       await refreshLibrary();
+      appendLog(`Job ${job.status}: ${completed}/${list.length} chats, ${failed} failed.`);
 
       // Return cleanly to the original URL if we navigated away
       if (startingUrl && startingUrl.startsWith('https://') && !bulkAbortRef.current) {
@@ -1544,6 +1591,8 @@ function SidePanelApp() {
                       bulkAbortRef.current = true;
                       bulkPausedRef.current = false;
                       setBulkPaused(false);
+                      setStatusMessage('Stopping\u2026');
+                      chrome.runtime.sendMessage({ type: 'CANCEL_EXTRACTION', tabId: activeTabId }).catch(() => {});
                     }}
                     className="inline-flex items-center gap-1 rounded bg-rose-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-600"
                   >
