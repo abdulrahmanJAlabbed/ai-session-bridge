@@ -232,7 +232,19 @@ function SidePanelApp() {
       syncPermissionsAndTab();
     })();
 
+    let lastStage = '';
     const onMessage = (msg: Record<string, unknown>) => {
+      if (msg?.type === 'EXTRACT_PROGRESS') {
+        const stage = String(msg.stage || '');
+        const detail = String(msg.detail || '');
+        setStatusMessage(`[${stage}] ${detail}`);
+        // Log every stage change, and scroll progress lines at most every ~4th update
+        if (stage !== 'scrolling' || lastStage !== 'scrolling' || Math.random() < 0.25) {
+          appendLog(`  · ${stage}: ${detail}`);
+        }
+        lastStage = stage;
+        return;
+      }
       if (msg?.type === 'ACTIVE_TAB_UPDATED') {
         setActivePlatform((msg.platform as PlatformId) || 'generic');
         setActiveUrl(String(msg.url || ''));

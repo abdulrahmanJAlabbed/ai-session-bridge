@@ -1,6 +1,13 @@
 import { createDefaultAdapterRegistry } from '@/core/adapters';
 import { InteractionStateMachine, type InteractionRequest } from '@/core/interaction/state-machine';
 
+export interface ExtractPoll {
+  status: 'idle' | 'running' | 'done' | 'error';
+  progress: { collected: number; iteration: number; scrollTop: number; elapsedMs: number };
+  error?: string;
+  result?: unknown;
+}
+
 declare global {
   interface Window {
     __AI_SESSION_BRIDGE_EXTRACTOR__?: {
@@ -9,6 +16,8 @@ declare global {
       diagnose: () => unknown;
       interact: (req: InteractionRequest) => Promise<unknown>;
       cancel: () => boolean;
+      startExtract: () => { started: boolean };
+      pollExtract: () => ExtractPoll;
       openConversation: (id: string, url: string) => Promise<{ ok: boolean; method: string }>;
     };
   }
@@ -64,6 +73,55 @@ export default defineUnlistedScript(() => {
       while (Date.now() < sigDeadline && turnSignature() === before) await sleep(200);
       await sleep(600);
       return { ok: true, method: 'click' };
+    },
+    /** Starts extraction without holding an open promise; the caller polls pollExtract() for live progress. */
+    startExtract() {
+      const w = window as unknown as { __AISB_JOB__?: ExtractPoll & { startedAt: number } };
+      if (w.__AISB_JOB__?.status === 'running') return { started: false };
+      const job: ExtractPoll & { startedAt: number } = {
+        status: 'running',
+        startedAt: Date.now(),
+        progress: { collected: 0, iteration: 0, scrollTop: 0, elapsedMs: 0 },
+      };
+      w.__AISB_JOB__ = job;
+      (async () => {
+        const adapter = registry.resolveForUrl(location.href, document);
+        if (!adapter) throw new Error('No adapter available for current page.');
+        abortHolder.c?.abort();
+        abortHolder.c = new AbortController();
+        const signal = abortHolder.c.signal;
+        const conversation = await adapter.extractConversation({
+          doc: document,
+          url: location.href,
+          stepDelayMs: 140,
+          signal,
+          onProgress: (p) => {
+            job.progress = { ...p, elapsedMs: Date.now() - job.startedAt };
+          },
+        });
+        job.result = {
+          platform: adapter.id,
+          surface: adapter.detectSurface(location.href, document),
+          conversation,
+          projects: adapter.discoverProjects(document, location.href),
+        };
+        job.status = 'done';
+      })().catch((e) => {
+        job.error = e instanceof Error ? e.message : String(e);
+        job.status = 'error';
+      });
+      return { started: true };
+    },
+    pollExtract() {
+      const job = (window as unknown as { __AISB_JOB__?: ExtractPoll & { startedAt: number } }).__AISB_JOB__;
+      if (!job) return { status: 'idle', progress: { collected: 0, iteration: 0, scrollTop: 0, elapsedMs: 0 } };
+      if (job.status === 'running') job.progress.elapsedMs = Date.now() - job.startedAt;
+      return {
+        status: job.status,
+        progress: job.progress,
+        error: job.error,
+        result: job.status === 'done' ? job.result : undefined,
+      };
     },
     async extract() {
       const adapter = registry.resolveForUrl(location.href, document);

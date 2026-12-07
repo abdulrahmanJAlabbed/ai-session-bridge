@@ -393,13 +393,25 @@ test.describe('AI Session Bridge — Real Chromium MV3 Unpacked E2E', () => {
       const out = await page.evaluate(async () => {
         const api = (window as unknown as {
           __AI_SESSION_BRIDGE_EXTRACTOR__?: {
-            extract: () => Promise<unknown>;
+            startExtract: () => { started: boolean };
+            pollExtract: () => { status: string; error?: string; result?: unknown };
             discover: () => unknown;
             diagnose: () => unknown;
           };
         }).__AI_SESSION_BRIDGE_EXTRACTOR__;
         if (!api) throw new Error('Extractor missing');
-        const res = await api.extract();
+        api.startExtract();
+        let res: unknown;
+        for (let i = 0; i < 120; i += 1) {
+          await new Promise((r) => setTimeout(r, 300));
+          const p = api.pollExtract();
+          if (p.status === 'error') throw new Error(p.error);
+          if (p.status === 'done') {
+            res = p.result;
+            break;
+          }
+        }
+        if (!res) throw new Error('poll never completed');
         const disc = api.discover();
         const sidebarTop = document.getElementById('sidebar-scroller')?.scrollTop ?? -1;
         return { res, disc, sidebarTop };

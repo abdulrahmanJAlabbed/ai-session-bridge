@@ -155,6 +155,89 @@ async function ensureOffscreenDocument(reason: chrome.offscreen.Reason, justific
   });
 }
 
+function emitProgress(stage: string, detail = ''): void {
+  chrome.runtime.sendMessage({ type: 'EXTRACT_PROGRESS', stage, detail }).catch(() => {});
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      }
+    );
+  });
+}
+
+async function execInTab<T>(tabId: number, func: () => T): Promise<T> {
+  const r = await chrome.scripting.executeScript({ target: { tabId }, func });
+  return r[0]?.result as T;
+}
+
+/**
+ * Runs extraction in the page WITHOUT holding one long-lived executeScript promise: starts it, then polls
+ * progress every 800ms (relaying live status to the side panel). Always terminates (budget + cancel + hard cap).
+ */
+async function extractViaPolling(tabId: number, maxMs = 95_000): Promise<unknown> {
+  emitProgress('inject', 'Injecting extractor…');
+  await withTimeout(ensureExtractorInjected(tabId), 8000, 'Injecting extractor');
+  const started = await withTimeout(
+    execInTab(tabId, () => window.__AI_SESSION_BRIDGE_EXTRACTOR__?.startExtract()),
+    8000,
+    'Starting extraction'
+  );
+  emitProgress('start', started?.started === false ? 'Joined running extraction.' : 'Extraction started in page.');
+  const t0 = Date.now();
+  let cancelSent = false;
+  let lastSig = '';
+  while (true) {
+    await new Promise((r) => setTimeout(r, 800));
+    const elapsed = Date.now() - t0;
+    let poll:
+      | {
+          status: string;
+          error?: string;
+          result?: unknown;
+          progress: { collected: number; iteration: number; scrollTop: number; elapsedMs: number };
+        }
+      | undefined;
+    try {
+      poll = await withTimeout(
+        execInTab(tabId, () => window.__AI_SESSION_BRIDGE_EXTRACTOR__?.pollExtract()) as Promise<typeof poll>,
+        6000,
+        'Page poll'
+      );
+    } catch (e) {
+      emitProgress('stalled', `Page not responding (${e instanceof Error ? e.message : String(e)})`);
+      if (elapsed > maxMs + 15_000) throw new Error('Page became unresponsive during extraction.');
+      continue;
+    }
+    if (!poll) throw new Error('Extractor not available in page.');
+    if (poll.status === 'done') return poll.result;
+    if (poll.status === 'error') throw new Error(poll.error || 'Extraction failed in page.');
+    const sig = `${poll.progress.collected}/${poll.progress.iteration}/${Math.round(poll.progress.scrollTop)}`;
+    if (sig !== lastSig) {
+      lastSig = sig;
+      emitProgress(
+        'scrolling',
+        `${poll.progress.collected} msgs · step ${poll.progress.iteration} · scrollTop ${Math.round(poll.progress.scrollTop)} · ${Math.round(poll.progress.elapsedMs / 1000)}s`
+      );
+    }
+    if (elapsed > maxMs && !cancelSent) {
+      cancelSent = true;
+      emitProgress('cancel', 'Time budget reached — finalising partial result…');
+      await execInTab(tabId, () => window.__AI_SESSION_BRIDGE_EXTRACTOR__?.cancel()).catch(() => {});
+    }
+    if (elapsed > maxMs + 20_000) throw new Error('Extraction exceeded hard time limit.');
+  }
+}
+
 export default defineBackground(() => {
   if (chrome.sidePanel?.setPanelBehavior) {
     chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {
@@ -182,9 +265,9 @@ export default defineBackground(() => {
             return;
           }
           case 'EXTRACT_ACTIVE_TAB': {
-            const data = await runInActiveTab(async () => {
-              return window.__AI_SESSION_BRIDGE_EXTRACTOR__?.extract();
-            });
+            const activeTab = await getActiveTab();
+            if (!activeTab?.id) throw new Error('No active browser tab found.');
+            const data = await extractViaPolling(activeTab.id);
             sendResponse({ ok: true, data });
             return;
           }
@@ -215,6 +298,7 @@ export default defineBackground(() => {
             if (!(await hasHostPermissionForUrl(parsedUrl.toString()))) {
               throw new Error(`Host permission required for ${parsedUrl.origin}.`);
             }
+            emitProgress('open', `Opening ${parsedUrl.pathname}`);
             const t0 = Date.now();
             const tab = msg.tabId ? await chrome.tabs.get(msg.tabId) : await getActiveTab();
             if (!tab?.id) throw new Error('No active browser tab found.');
@@ -240,11 +324,10 @@ export default defineBackground(() => {
               }
             }
             const t1 = Date.now();
+            emitProgress('hydrate', 'Waiting for chat to render…');
             await waitForTranscriptHydration(tab.id, 9000);
             const t2 = Date.now();
-            const data = await runInTab(tab.id, async () => {
-              return window.__AI_SESSION_BRIDGE_EXTRACTOR__?.extract();
-            });
+            const data = await extractViaPolling(tab.id);
             const t3 = Date.now();
             sendResponse({
               ok: true,
