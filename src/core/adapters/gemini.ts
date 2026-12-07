@@ -34,6 +34,17 @@ function normalizeGeminiId(raw: string): string {
   return cleaned;
 }
 
+/** Returns the conversation id only for genuine Gemini chat paths (/app/<id>, /u/N/app/<id>) on gemini.google.com. */
+function geminiChatIdFromHref(href: string, baseUrl: string): string {
+  try {
+    const u = new URL(href, baseUrl);
+    if (u.hostname.toLowerCase() !== 'gemini.google.com') return '';
+    return u.pathname.match(/^(?:\/u\/\d+)?\/app\/([A-Za-z0-9_-]{6,64})\/?$/)?.[1] ?? '';
+  } catch {
+    return '';
+  }
+}
+
 function canonicalUrlKey(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
@@ -119,14 +130,14 @@ export class GeminiAdapter implements PlatformAdapter {
     ].join(', ');
     for (const a of Array.from(doc.querySelectorAll(linkSelectors))) {
       const href = a.getAttribute('href') || '';
-      const m = href.match(/\/app\/([A-Za-z0-9_-]{4,})/);
-      if (!m?.[1]) continue;
+      const chatId = geminiChatIdFromHref(href, url);
+      if (!chatId) continue;
       handledElements.add(a);
       const container = a.closest('[data-test-id="conversation"], [data-conversation-id]');
       if (container) handledElements.add(container);
       const titleEl = a.querySelector('.conversation-title, [data-test-id="conversation-title"]');
       const label = (titleEl?.textContent || a.getAttribute('aria-label') || a.textContent || '').trim();
-      addEntry(m[1], label, href);
+      addEntry(chatId, label, href);
     }
 
     // 2) Button/div sidebar items carrying data-conversation-id / jslog ONLY when Pass 1 didn't already capture them
@@ -148,10 +159,10 @@ export class GeminiAdapter implements PlatformAdapter {
     }
 
     // 3) Always include the currently open conversation even if the left sidebar is collapsed
-    const curMatch = url.match(/\/app\/([A-Za-z0-9_-]{4,})/);
-    if (curMatch?.[1]) {
+    const curId = geminiChatIdFromHref(url, url);
+    if (curId) {
       const meta = this.inspectMetadata(doc, url);
-      addEntry(curMatch[1], meta.title || curMatch[1], url);
+      addEntry(curId, meta.title || curId, url);
     }
 
     // 4) Gemini renders desktop + mobile/overlay sidenavs: collapse an exactly repeated title sequence

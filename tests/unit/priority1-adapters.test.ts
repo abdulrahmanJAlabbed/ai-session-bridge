@@ -128,6 +128,17 @@ describe('Priority 1 Adapters (Claude, Gemini, Grok — Strict Schema Verified)'
     expect(a.discoverConversations(repeated, 'https://gemini.google.com/app').length).toBe(2);
   });
 
+  it('GeminiAdapter: ignores non-chat links that merely embed /app/<id> (Google account sign-out continue= URLs)', () => {
+    const a = new GeminiAdapter();
+    const doc = makeDoc(`<html><body>
+      <a href="https://accounts.google.com/SignOutOptions?hl=en&continue=https://gemini.google.com/app/a9c603a510094fc1&ec=GBRAkgU">Sign out</a>
+      <a href="/app/realchat_0001">Real chat</a>
+    </body></html>`);
+    const found = a.discoverConversations(doc, 'https://gemini.google.com/app/a9c603a510094fc1');
+    expect(found.every((f) => f.url.startsWith('https://gemini.google.com/app/'))).toBe(true);
+    expect(found.map((f) => f.id).sort()).toEqual(['a9c603a510094fc1', 'realchat_0001']);
+  });
+
   it('GeminiAdapter: targets chat scroller (never left sidebar), strips UI chrome, handles repeated prompts & discovers chats', async () => {
     const a = new GeminiAdapter();
     const doc = makeDoc(`

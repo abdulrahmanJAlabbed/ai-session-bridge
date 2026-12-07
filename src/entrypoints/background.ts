@@ -209,7 +209,10 @@ export default defineBackground(() => {
               throw new Error('Bulk navigation only allows HTTPS AI platform URLs.');
             }
             const targetPlatform = detectPlatformFromUrl(parsedUrl.toString());
-            if (targetPlatform === 'generic' && !(await hasHostPermissionForUrl(parsedUrl.toString()))) {
+            if (targetPlatform === 'generic') {
+              throw new Error(`Refusing to navigate to non-AI-platform URL ${parsedUrl.origin}.`);
+            }
+            if (!(await hasHostPermissionForUrl(parsedUrl.toString()))) {
               throw new Error(`Host permission required for ${parsedUrl.origin}.`);
             }
             const tab = msg.tabId ? await chrome.tabs.get(msg.tabId) : await getActiveTab();
