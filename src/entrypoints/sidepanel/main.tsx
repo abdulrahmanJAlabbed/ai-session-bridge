@@ -62,6 +62,18 @@ import {
   pushConversationToBrainOs,
   type BrainOsPermissionPolicy,
 } from '@/core/bridge/brain-os-bridge';
+import {
+  TabPermissionError,
+  canRunDirectScripting,
+  cancelTabExtractionDirect,
+  diagnoseActiveTabDirect,
+  discoverActiveTabDirect,
+  extractTabDirect,
+  getActiveTabDirect,
+  hidePageOverlayDirect,
+  navigateTabDirect,
+  openAndExtractChatDirect,
+} from './tab-runner';
 
 declare const __BUILD_ID__: string;
 
@@ -140,6 +152,7 @@ function SidePanelApp() {
 
   // Bulk auto-navigation state
   const [discoveredChats, setDiscoveredChats] = useState<DiscoveredConversationSummary[]>([]);
+  const [bulkItemStatus, setBulkItemStatus] = useState<Record<string, string>>({});
   const [bulkRunning, setBulkRunning] = useState<boolean>(false);
   const [bulkPaused, setBulkPaused] = useState<boolean>(false);
   const [bulkCurrentLabel, setBulkCurrentLabel] = useState<string>('');
@@ -147,6 +160,7 @@ function SidePanelApp() {
   const [bulkTotal, setBulkTotal] = useState<number>(0);
   const bulkAbortRef = useRef<boolean>(false);
   const bulkPausedRef = useRef<boolean>(false);
+  const bulkTabIdRef = useRef<number | undefined>(undefined);
 
   // Extract controls
   const [exportFormat, setExportFormat] = useState<ExportFormat>('zip');
@@ -359,20 +373,44 @@ function SidePanelApp() {
     setStatusMessage('Scrolling up to load full chat history & extracting...');
     appendLog(`Starting current-chat extraction on ${descriptor.name} (${activeUrl || 'active tab'})...`);
     try {
-      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
-        throw new Error('Active tab extraction requires running inside Chrome Extension context.');
+      let data: {
+        conversation: NormalizedConversation;
+        projects?: import('@/core/schema').NormalizedProject[];
+      };
+
+      if (canRunDirectScripting()) {
+        const tab = await getActiveTabDirect();
+        bulkTabIdRef.current = tab.id;
+        let lastStage = '';
+        data = await extractTabDirect(tab.id!, {
+          label: `Extracting ${descriptor.name}`,
+          maxMs: 95_000,
+          onStage: (stage, detail) => {
+            setStatusMessage(`[${stage}] ${detail}`);
+            if (stage !== 'scrolling' || lastStage !== 'scrolling') {
+              appendLog(`  · ${stage}: ${detail}`);
+            }
+            lastStage = stage;
+          },
+        });
+      } else {
+        if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+          throw new Error('Active tab extraction requires running inside Chrome Extension context.');
+        }
+        const resp = await chrome.runtime.sendMessage({ type: 'EXTRACT_ACTIVE_TAB' });
+        if (!resp?.ok || !resp.data?.conversation) {
+          handlePermissionErrorResponse(resp);
+          throw new Error(resp?.error || 'Could not extract conversation from active tab.');
+        }
+        data = resp.data;
       }
-      const resp = await chrome.runtime.sendMessage({ type: 'EXTRACT_ACTIVE_TAB' });
-      if (!resp?.ok || !resp.data?.conversation) {
-        handlePermissionErrorResponse(resp);
-        throw new Error(resp?.error || 'Could not extract conversation from active tab.');
-      }
-      const conv = resp.data.conversation as NormalizedConversation;
+
+      const conv = data.conversation;
       const scrollLogs = (conv.extractionReport?.warnings ?? []).filter((w) => w.startsWith('[scroll]'));
       for (const l of scrollLogs) appendLog(l);
 
       await library.saveConversation(conv);
-      for (const proj of resp.data.projects ?? []) {
+      for (const proj of data.projects ?? []) {
         await library.saveProject(proj);
       }
       setLatestExtracted(conv);
@@ -395,6 +433,13 @@ function SidePanelApp() {
         );
       }
     } catch (err) {
+      if (err instanceof TabPermissionError) {
+        handlePermissionErrorResponse({
+          needsPermission: true,
+          originPattern: err.originPattern,
+          error: err.message,
+        });
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (/Cannot access contents of the page|Host permission needed/i.test(msg)) {
         setShowPermissionHelper(true);
@@ -408,16 +453,16 @@ function SidePanelApp() {
   };
 
   /**
-   * Discovers all accessible conversations in the sidebar/platform and sequentially navigates
-   * through EVERY conversation to scroll-load, extract, and save them to IndexedDB with live
-   * checkpoints, Pause/Resume, and Stop!
+   * Discovers all accessible conversations in the sidebar/platform and sequentially clicks/navigates
+   * through EVERY conversation directly from the Side Panel (no MV3 Service Worker sleep drops!),
+   * with a visible on-screen cursor + highlight ring, live logs, IndexedDB checkpoints, Pause/Resume & Stop.
    */
   const handleDiscoverAndExtractAll = async () => {
     setErrorMessage('');
     const okPerm = await ensureKnownOriginPermissionOnGesture();
     if (!okPerm) return;
 
-    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+    if (!canRunDirectScripting()) {
       setErrorMessage('Bulk auto-navigation requires running inside Chrome Extension context.');
       return;
     }
@@ -425,12 +470,17 @@ function SidePanelApp() {
     setBusy(true);
     setBulkRunning(true);
     setBulkPaused(false);
+    setBulkItemStatus({});
+    setShowLogs(true);
     bulkAbortRef.current = false;
     bulkPausedRef.current = false;
     setStatusMessage('Discovering conversations in sidebar...');
-    appendLog(`Starting Discover & Auto-Navigate All on ${descriptor.name}...`);
+    appendLog(`Starting Discover & Auto-Navigate All on ${descriptor.name} (direct tab mode)...`);
 
-    const startingUrl = activeUrl;
+    const startingTab = await getActiveTabDirect().catch(() => null);
+    const targetTabId = startingTab?.id ?? activeTabId;
+    bulkTabIdRef.current = targetTabId;
+    const startingUrl = startingTab?.url || activeUrl;
     const jobId = `job_${Date.now()}`;
     let job: ExtractionJob = {
       id: jobId,
@@ -451,12 +501,10 @@ function SidePanelApp() {
     };
 
     try {
-      const discResp = await chrome.runtime.sendMessage({ type: 'DISCOVER_ACTIVE_TAB' });
-      if (!discResp?.ok) {
-        handlePermissionErrorResponse(discResp);
-        throw new Error(discResp?.error || 'Could not discover conversations on this tab.');
-      }
-      const rawList = (discResp.data?.conversations ?? []) as DiscoveredConversationSummary[];
+      const { tabId, data: discData } = await discoverActiveTabDirect(targetTabId);
+      bulkTabIdRef.current = tabId;
+
+      const rawList = (discData.conversations ?? []) as DiscoveredConversationSummary[];
       const seenKeys = new Set<string>();
       const list = rawList.filter((c) => {
         const key = `${c.id}|${c.url}`.toLowerCase();
@@ -469,7 +517,7 @@ function SidePanelApp() {
       if (list.length !== rawList.length) {
         appendLog(`Removed ${rawList.length - list.length} duplicate sidebar entr(ies).`);
       }
-      const discoveredProjects = discResp.data?.projects ?? [];
+      const discoveredProjects = discData.projects ?? [];
       for (const proj of discoveredProjects) {
         await library.saveProject(proj);
       }
@@ -495,116 +543,81 @@ function SidePanelApp() {
       let completed = 0;
       let failed = 0;
 
-      const raceWithStop = <T,>(
-        p: Promise<T>,
-        timeoutMs: number
-      ): Promise<{ kind: 'value'; value: T } | { kind: 'stopped' } | { kind: 'timeout' } | { kind: 'error'; message: string }> =>
-        new Promise((resolve) => {
-          let done = false;
-          const finish = (r: { kind: 'value'; value: T } | { kind: 'stopped' } | { kind: 'timeout' } | { kind: 'error'; message: string }) => {
-            if (done) return;
-            done = true;
-            clearInterval(poll);
-            clearTimeout(timer);
-            resolve(r);
-          };
-          const poll = setInterval(() => {
-            if (bulkAbortRef.current) finish({ kind: 'stopped' });
-          }, 120);
-          const timer = setTimeout(() => finish({ kind: 'timeout' }), timeoutMs);
-          p.then(
-            (value) => finish({ kind: 'value', value }),
-            (e) => finish({ kind: 'error', message: e instanceof Error ? e.message : String(e) })
-          );
-        });
-
       for (let i = 0; i < list.length; i += 1) {
         if (bulkAbortRef.current) {
           appendLog('Bulk extraction stopped by user.');
           break;
         }
         while (bulkPausedRef.current && !bulkAbortRef.current) {
-          await new Promise((r) => setTimeout(r, 300));
+          await new Promise((r) => setTimeout(r, 250));
         }
         if (bulkAbortRef.current) break;
 
         const item = list[i]!;
         setBulkCurrentLabel(`${i + 1}/${list.length}: ${item.title || item.id}`);
-        setStatusMessage(`Navigating & extracting (${i + 1}/${list.length}): ${item.title || item.id}`);
-        appendLog(`[${i + 1}/${list.length}] Navigating to ${item.url}`);
+        setBulkItemStatus((prev) => ({ ...prev, [item.id]: 'running' }));
+        setStatusMessage(`Opening & extracting (${i + 1}/${list.length}): ${item.title || item.id}`);
+        appendLog(`[${i + 1}/${list.length}] Opening "${item.title || item.id}" (${item.url})`);
 
+        let lastStage = '';
+        let scrollTicks = 0;
         try {
-          const sendOnce = () =>
-            chrome.runtime.sendMessage({
-              type: 'NAVIGATE_AND_EXTRACT_URL',
-              url: item.url,
-              tabId: activeTabId,
-              waitMs: 750,
-              conversationId: item.id,
-            });
-          let raced = await raceWithStop(sendOnce(), 110_000);
-          if (raced.kind === 'error') {
-            appendLog(`  channel error: ${raced.message} — retrying once`);
-            await new Promise((r) => setTimeout(r, 1200));
-            raced = await raceWithStop(sendOnce(), 110_000);
+          const res = await openAndExtractChatDirect(tabId, item, i, list.length, {
+            isAborted: () => bulkAbortRef.current,
+            waitMs: 700,
+            onStage: (stage, detail) => {
+              setStatusMessage(`[${i + 1}/${list.length} · ${stage}] ${detail}`);
+              if (stage === 'scrolling') {
+                scrollTicks += 1;
+                if (scrollTicks === 1 || scrollTicks % 4 === 0) {
+                  appendLog(`  · ${stage}: ${detail}`);
+                }
+              } else if (stage !== lastStage || stage === 'stalled' || stage === 'navigate') {
+                appendLog(`  · ${stage}: ${detail}`);
+              }
+              lastStage = stage;
+            },
+          });
+
+          const conv = res.data.conversation;
+          if (!conv.title || conv.title === 'Gemini') {
+            conv.title = item.title || conv.title;
           }
-          if (raced.kind === 'error') {
-            failed += 1;
-            job.progress!.failedFiles = failed;
-            appendLog(`  WARN failed "${item.title}": channel error: ${raced.message}`);
-            continue;
-          }
-          if (raced.kind === 'stopped') {
-            appendLog('  Stop requested — cancelling the in-progress extraction.');
-            chrome.runtime.sendMessage({ type: 'CANCEL_EXTRACTION', tabId: activeTabId }).catch(() => {});
-            break;
-          }
-          if (raced.kind === 'timeout') {
-            failed += 1;
-            job.progress!.failedFiles = failed;
-            appendLog(`  WARN timed out after 110s on "${item.title}" — skipping to next chat.`);
-            chrome.runtime.sendMessage({ type: 'CANCEL_EXTRACTION', tabId: activeTabId }).catch(() => {});
-            continue;
-          }
-          const navResp = raced.value as Record<string, any> | undefined;
-          if (navResp?.timings) {
-            const t = navResp.timings as { openMs: number; hydrateMs: number; extractMs: number };
-            appendLog(`  timings: open ${t.openMs}ms, hydrate ${t.hydrateMs}ms, extract ${t.extractMs}ms`);
-          }
-          if (!navResp?.ok || !navResp.data?.conversation) {
-            failed += 1;
-            job.progress!.failedFiles = failed;
-            appendLog(`  WARN failed "${item.title}": ${navResp?.error || (navResp ? 'no conversation in response' : 'background returned no response (service worker restarted or old build — reload extension and reopen this panel)')}`);
-          } else {
-            const conv = navResp.data.conversation as NormalizedConversation;
-            if (!conv.title || conv.title === 'Gemini') {
-              conv.title = item.title || conv.title;
-            }
-            await library.saveConversation(conv);
-            setLatestExtracted(conv);
-            completed += 1;
-            totalMsgs += conv.messages.length;
-            job.progress!.conversationsCompleted = completed;
-            job.progress!.messagesExtracted = totalMsgs;
-            for (const w of (conv.extractionReport?.warnings ?? []).filter((x) => !x.startsWith('[scroll]'))) {
-              appendLog(`  note: ${w}`);
-            }
-            appendLog(`  OK "${conv.title}" -> ${conv.messages.length} msg(s) (${conv.extractionReport?.completeness ?? 'unverified'})`);
+          await library.saveConversation(conv);
+          setLatestExtracted(conv);
+          completed += 1;
+          totalMsgs += conv.messages.length;
+          job.progress!.conversationsCompleted = completed;
+          job.progress!.messagesExtracted = totalMsgs;
+          setBulkItemStatus((prev) => ({ ...prev, [item.id]: `ok:${conv.messages.length}` }));
+          appendLog(
+            `  OK (${res.method}, ${Math.round((res.openMs + res.hydrateMs + res.extractMs) / 1000)}s) "${conv.title}" -> ${conv.messages.length} msg(s) (${conv.extractionReport?.completeness ?? 'unverified'})`
+          );
+          for (const w of (conv.extractionReport?.warnings ?? []).filter((x) => !x.startsWith('[scroll]'))) {
+            appendLog(`  note: ${w}`);
           }
         } catch (itemErr) {
+          const msg = itemErr instanceof Error ? itemErr.message : String(itemErr);
+          if (msg === '__STOPPED_BY_USER__' || bulkAbortRef.current) {
+            appendLog('  Stopped by user.');
+            setBulkItemStatus((prev) => ({ ...prev, [item.id]: 'stopped' }));
+            break;
+          }
           failed += 1;
           job.progress!.failedFiles = failed;
-          appendLog(`  ERROR "${item.title}": ${itemErr instanceof Error ? itemErr.message : String(itemErr)}`);
+          setBulkItemStatus((prev) => ({ ...prev, [item.id]: `err:${msg.slice(0, 60)}` }));
+          appendLog(`  WARN failed "${item.title || item.id}": ${msg}`);
         }
 
         setBulkCompleted(completed);
         await library.saveJob(job);
         await refreshLibrary();
-        // Polite delay between navigations to avoid triggering platform rate limits
         if (i + 1 < list.length && !bulkAbortRef.current) {
-          await new Promise((r) => setTimeout(r, 550));
+          await new Promise((r) => setTimeout(r, 450));
         }
       }
+
+      await hidePageOverlayDirect(tabId);
 
       if (job.progress) {
         job.progress.partialExport = bulkAbortRef.current || failed > 0;
@@ -616,11 +629,10 @@ function SidePanelApp() {
       };
       await library.saveJob(job);
       await refreshLibrary();
-      appendLog(`Job ${job.status}: ${completed}/${list.length} chats, ${failed} failed.`);
+      appendLog(`Job ${job.status}: ${completed}/${list.length} chats saved (${totalMsgs} msgs), ${failed} failed.`);
 
-      // Return cleanly to the original URL if we navigated away
       if (startingUrl && startingUrl.startsWith('https://') && !bulkAbortRef.current) {
-        await chrome.runtime.sendMessage({ type: 'NAVIGATE_TAB', url: startingUrl, tabId: activeTabId }).catch(() => {});
+        await navigateTabDirect(tabId, startingUrl).catch(() => {});
       }
 
       setStatusMessage(
@@ -629,13 +641,24 @@ function SidePanelApp() {
           : `Finished! Extracted ${completed}/${list.length} chat(s) (${totalMsgs} total messages saved to Library).`
       );
     } catch (err) {
+      if (err instanceof TabPermissionError) {
+        handlePermissionErrorResponse({
+          needsPermission: true,
+          originPattern: err.originPattern,
+          error: err.message,
+        });
+      }
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMessage(msg);
       setStatusMessage('');
+      appendLog(`ERROR: ${msg}`);
       job = { ...job, status: 'failed', finishedAt: new Date().toISOString() };
       await library.saveJob(job).catch(() => {});
       await refreshLibrary();
     } finally {
+      if (bulkTabIdRef.current !== undefined) {
+        await hidePageOverlayDirect(bulkTabIdRef.current);
+      }
       setBulkRunning(false);
       setBulkPaused(false);
       setBulkCurrentLabel('');
@@ -650,17 +673,30 @@ function SidePanelApp() {
 
     setBusy(true);
     try {
-      if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
-        throw new Error('Diagnostics require Chrome Extension tab context.');
+      if (canRunDirectScripting()) {
+        const report = await diagnoseActiveTabDirect(activeTabId);
+        setDiagReport(report);
+        appendLog(`Diagnostics: ${report.message}`);
+      } else {
+        if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+          throw new Error('Diagnostics require Chrome Extension tab context.');
+        }
+        const resp = await chrome.runtime.sendMessage({ type: 'DIAGNOSE_ACTIVE_TAB' });
+        if (!resp?.ok) {
+          handlePermissionErrorResponse(resp);
+          throw new Error(resp?.error || 'Diagnostics failed.');
+        }
+        setDiagReport(resp.data as AdapterDiagnosticReport);
+        appendLog(`Diagnostics: ${(resp.data as AdapterDiagnosticReport).message}`);
       }
-      const resp = await chrome.runtime.sendMessage({ type: 'DIAGNOSE_ACTIVE_TAB' });
-      if (!resp?.ok) {
-        handlePermissionErrorResponse(resp);
-        throw new Error(resp?.error || 'Diagnostics failed.');
-      }
-      setDiagReport(resp.data as AdapterDiagnosticReport);
-      appendLog(`Diagnostics: ${(resp.data as AdapterDiagnosticReport).message}`);
     } catch (err) {
+      if (err instanceof TabPermissionError) {
+        handlePermissionErrorResponse({
+          needsPermission: true,
+          originPattern: err.originPattern,
+          error: err.message,
+        });
+      }
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -1622,8 +1658,8 @@ function SidePanelApp() {
                       bulkAbortRef.current = true;
                       bulkPausedRef.current = false;
                       setBulkPaused(false);
-                      setStatusMessage('Stopping\u2026');
-                      chrome.runtime.sendMessage({ type: 'CANCEL_EXTRACTION', tabId: activeTabId }).catch(() => {});
+                      setStatusMessage('Stopping…');
+                      cancelTabExtractionDirect(bulkTabIdRef.current ?? activeTabId).catch(() => {});
                     }}
                     className="inline-flex items-center gap-1 rounded bg-rose-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-600"
                   >
@@ -1648,13 +1684,68 @@ function SidePanelApp() {
                 <div className="font-semibold text-slate-200">
                   Last Discovered Sidebar List ({discoveredChats.length})
                 </div>
-                <ul className="mt-1.5 max-h-28 space-y-0.5 overflow-auto text-slate-400">
-                  {discoveredChats.slice(0, 25).map((d) => (
-                    <li key={d.id} className="truncate">
-                      • {d.title || d.id}
-                    </li>
-                  ))}
+                <ul className="mt-1.5 max-h-36 space-y-1 overflow-auto text-slate-400">
+                  {discoveredChats.slice(0, 30).map((d) => {
+                    const st = bulkItemStatus[d.id];
+                    return (
+                      <li key={d.id} title={d.url} className="flex items-center justify-between gap-2">
+                        <span className="truncate">• {d.title || d.id}</span>
+                        {st && (
+                          <span
+                            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              st.startsWith('ok:')
+                                ? 'bg-emerald-950 text-emerald-300'
+                                : st === 'running'
+                                  ? 'bg-amber-950 text-amber-300'
+                                  : 'bg-rose-950 text-rose-300'
+                            }`}
+                          >
+                            {st.startsWith('ok:')
+                              ? `${st.slice(3)} msgs`
+                              : st.startsWith('err:')
+                                ? 'failed'
+                                : st}
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
+              </div>
+            )}
+
+            {extractionLogs.length > 0 && (
+              <div className="rounded-lg border border-slate-800 bg-[#0f172a] p-2.5 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 font-semibold text-slate-200">
+                    <TerminalWindow size={14} className="text-emerald-400" />
+                    <span>Live Run Log ({extractionLogs.length})</span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(extractionLogs.join('\n')).catch(() => {});
+                        setStatusMessage('Copied run log to clipboard.');
+                      }}
+                      className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700"
+                    >
+                      Copy
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowLogs((v) => !v)}
+                      className="text-[10px] text-slate-400 hover:text-slate-200"
+                    >
+                      {showLogs ? 'Hide' : 'Show'}
+                    </button>
+                  </div>
+                </div>
+                {showLogs && (
+                  <pre className="mt-1.5 max-h-44 overflow-auto rounded border border-slate-800 bg-slate-950 p-2 font-mono text-[10px] leading-relaxed text-slate-300">
+                    {extractionLogs.join('\n')}
+                  </pre>
+                )}
               </div>
             )}
 

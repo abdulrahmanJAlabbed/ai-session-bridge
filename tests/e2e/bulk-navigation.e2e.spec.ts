@@ -41,16 +41,22 @@ const PAGE = (activeId: string) => `<!doctype html><html><head><meta charset="ut
 .conversation-container{min-height:200px;padding:12px;border-bottom:1px solid #333}</style></head><body>
 <bard-sidenav><div id="side">
   <a href="/app/chatone0001">Chat One</a><a href="/app/chattwo0002">Chat Two</a>
+  <div data-test-id="conversation" jslog='186014;track:generic_click;["c_chatthree003"]' style="padding:8px;cursor:pointer;"><span class="conversation-title">Chat Three Div</span></div>
   <a href="https://accounts.google.com/SignOutOptions?continue=https://gemini.google.com/app/chatone0001">Sign out</a>
 </div></bard-sidenav>
 <chat-window><infinite-scroller id="chat" class="chat-history">${turns(activeId, 6)}</infinite-scroller>
 <rich-textarea><div class="ql-editor" contenteditable="true"></div></rich-textarea></chat-window>
 <script>
   const chat=document.getElementById('chat'); chat.scrollTop=chat.scrollHeight;
-  document.querySelectorAll('#side a[href^="/app/"]').forEach(a=>a.addEventListener('click',e=>{
-    e.preventDefault(); const id=a.getAttribute('href').split('/').pop();
-    history.pushState({},'',a.getAttribute('href'));
+  const openId = (id) => {
+    history.pushState({},'', '/app/' + id);
     setTimeout(()=>{ chat.innerHTML=${JSON.stringify('')}+ (${turns.toString()})(id,5); chat.scrollTop=chat.scrollHeight; },250);
+  };
+  document.querySelectorAll('#side a[href^="/app/"]').forEach(a=>a.addEventListener('click',e=>{
+    e.preventDefault(); openId(a.getAttribute('href').split('/').pop());
+  }));
+  document.querySelectorAll('#side [data-test-id="conversation"]').forEach(d=>d.addEventListener('click',()=>{
+    openId('chatthree003');
   }));
 </script></body></html>`;
 
@@ -105,6 +111,69 @@ test('background NAVIGATE_AND_EXTRACT_URL: current chat, then SPA click-navigati
     console.log('chat2', second.ms, 'ms', second.resp.ok, second.resp.error, second.resp.data?.conversation?.messages?.length);
     expect(second.resp.ok, String(second.resp.error)).toBe(true);
     expect(JSON.stringify(second.resp.data.conversation.messages[0])).toContain('chattwo0002 question 0');
+
+    // Direct side-panel scripting path (no service worker hop!) clicks a non-anchor Gemini div with visible cursor + banner
+    const third = await panel.evaluate(async () => {
+      const tabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
+      const tabId = tabs[0]!.id!;
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['extractor.js'] });
+      const opened = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: () =>
+          (window as any).__AI_SESSION_BRIDGE_EXTRACTOR__?.openConversation(
+            'chatthree003',
+            'https://gemini.google.com/app/chatthree003',
+            'Chat Three Div',
+            '[3/3] Opening Chat Three Div'
+          ),
+      });
+      const overlayCheck = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: () => ({
+          hasCursor: Boolean(document.getElementById('__aisb_cursor__')),
+          hasBanner: Boolean(document.getElementById('__aisb_banner__')),
+          path: location.pathname,
+        }),
+      });
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        func: () => (window as any).__AI_SESSION_BRIDGE_EXTRACTOR__?.startExtract('[3/3] Chat Three Div'),
+      });
+      let res: any = null;
+      for (let i = 0; i < 60; i += 1) {
+        await new Promise((r) => setTimeout(r, 300));
+        const p = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: () => (window as any).__AI_SESSION_BRIDGE_EXTRACTOR__?.pollExtract(),
+        });
+        const poll = p[0]?.result as any;
+        if (poll?.status === 'done') {
+          res = poll.result;
+          break;
+        }
+        if (poll?.status === 'error') throw new Error(poll.error);
+      }
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        func: () => (window as any).__AI_SESSION_BRIDGE_EXTRACTOR__?.hideOverlay(),
+      });
+      const afterClean = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: () => Boolean(document.getElementById('__aisb_cursor__') || document.getElementById('__aisb_banner__')),
+      });
+      return {
+        opened: opened[0]?.result,
+        overlay: overlayCheck[0]?.result,
+        msgCount: res?.conversation?.messages?.length ?? 0,
+        firstMsg: JSON.stringify(res?.conversation?.messages?.[0] ?? ''),
+        overlayLeftOver: afterClean[0]?.result,
+      };
+    });
+    expect(third.opened).toMatchObject({ ok: true, method: 'click' });
+    expect(third.overlay).toMatchObject({ hasCursor: true, hasBanner: true, path: '/app/chatthree003' });
+    expect(third.msgCount).toBe(10);
+    expect(third.firstMsg).toContain('chatthree003 question 0');
+    expect(third.overlayLeftOver).toBe(false);
 
     await gem.bringToFront();
     const disc = await panel.evaluate(async () => {
