@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: pnpm typecheck
+
+      - name: Unit, Integration, Security & Stress Tests
+        run: pnpm test
+
+      - name: Build Chrome MV3 extension
+        run: pnpm build
+
+      - name: Verify zero static host_permissions in manifest
+        run: |
+          node -e '
+            const fs = require("fs");
+            const m = JSON.parse(fs.readFileSync("dist/chrome-mv3/manifest.json", "utf8"));
+            if (m.host_permissions && m.host_permissions.length > 0) {
+              console.error("FAIL: static host_permissions must be empty!", m.host_permissions);
+              process.exit(1);
+            }
+            console.log("OK: zero static host_permissions verified.");
+          '
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install chromium
+
+      - name: Run real Chromium MV3 E2E tests
+        run: pnpm test:e2e
+
+      - name: Package extension ZIP artifact
+        run: pnpm zip
+
+      - name: Upload built extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-session-bridge-chrome-mv3
+          path: dist/*.zip

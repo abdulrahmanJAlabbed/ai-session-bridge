@@ -1,0 +1,26 @@
+name: New Platform Support Request
+description: Request a new AI platform adapter or upgraded capability support.
+labels: ["enhancement", "platform-adapter"]
+body:
+  - type: input
+    id: platform_name
+    attributes:
+      label: Platform Name & URL
+      placeholder: "e.g. Example AI (https://chat.example.ai)"
+    validations:
+      required: true
+  - type: checkboxes
+    id: capabilities
+    attributes:
+      label: Desired Capabilities
+      options:
+        - label: Single conversation extraction
+        - label: Virtualized long-history harvesting
+        - label: Projects / Spaces / Artifacts preservation
+        - label: Official export importer
+        - label: Cross-platform transfer target
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional Context
+      description: Describe DOM structure notes, official export formats, or quirks.

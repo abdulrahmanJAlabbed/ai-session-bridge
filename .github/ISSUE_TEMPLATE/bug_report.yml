@@ -1,0 +1,42 @@
+name: Bug Report / Adapter Drift
+description: Report broken extraction, DOM drift on an AI platform, or an extension bug.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please **never** paste personal conversations, API keys, cookies, or session tokens.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: AI Platform
+      options:
+        - ChatGPT
+        - Claude
+        - Gemini
+        - Grok
+        - DeepSeek
+        - Perplexity
+        - Microsoft Copilot
+        - Qwen
+        - Kimi
+        - Mistral Le Chat
+        - Poe
+        - Google AI Studio
+        - NotebookLM
+        - Other / Extension UI
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized Adapter Diagnostics Report (Optional)
+      description: Paste the output of the Side Panel "Diagnose" button (contains zero user text).
+      render: json
