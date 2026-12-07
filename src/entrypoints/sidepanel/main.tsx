@@ -426,6 +426,7 @@ function SidePanelApp() {
             <button
               key={item.id}
               type="button"
+              aria-current={active ? 'page' : undefined}
               onClick={() => setActiveTab(item.id)}
               className={`flex items-center justify-center gap-1.5 border-b-2 py-2 text-xs font-medium whitespace-nowrap transition ${
                 active
